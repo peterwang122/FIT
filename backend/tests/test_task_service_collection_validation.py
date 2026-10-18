@@ -151,6 +151,37 @@ def test_douyin_partial_rejects_unpersisted_or_mismatched_results(monkeypatch, r
     assert run.status == "failed"
 
 
+def test_douyin_note_partial_validates_fresh_snapshot_and_preserves_missing_reason():
+    class SnapshotSession(_FakeSession):
+        refreshed = False
+
+        def in_transaction(self):
+            return not self.refreshed
+
+        def rollback(self):
+            self.refreshed = True
+
+        def execute(self, statement, params=None):
+            if not self.refreshed:
+                return _FakeExecuteResult(None)
+            return super().execute(statement, params)
+
+    db = SnapshotSession(execute_rows=[
+        {"emotion_value": 34, "data_source": "douyin_coze", "source_file": "douyin:123"},
+        {"emotion_value": 5, "data_source": "douyin_coze", "source_file": "douyin:123"},
+        {"emotion_value": 10, "data_source": "douyin_coze", "source_file": "douyin:123"},
+    ])
+    summary = TaskService(db)._douyin_partial_summary({
+        "target_date": "2026-10-13", "video_id": "123",
+        "values": {"sz50_emotion": 34, "zz500_emotion": 5, "zz1000_emotion": 10},
+        "missing_reason": "图文 OCR 未识别到可核验数值",
+    }, date(2026, 10, 13))
+    assert db.refreshed
+    assert "3/4项" in summary and "上证50=34" in summary
+    assert "图文 OCR 未识别到可核验数值：沪深300" in summary
+    assert len(db.executed) == 3
+
+
 def test_collection_validation_fails_when_target_trade_date_is_missing():
     service = TaskService(
         _FakeSession(execute_rows=[{"target_count": 0, "latest_date": date(2026, 4, 29)}])

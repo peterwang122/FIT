@@ -2769,6 +2769,10 @@ class TaskService:
             or not set(values).issubset(MANUAL_DOUYIN_EMOTION_FIELDS)
         ):
             raise ValueError("抖音部分结果的日期、作品或指标不合法")
+        # The collector commits in another connection; discard the pre-request snapshot.
+        in_transaction = getattr(self.db, "in_transaction", None)
+        if callable(in_transaction) and in_transaction():
+            self.db.rollback()
         saved, protected = [], []
         for field_name, label in MANUAL_DOUYIN_EMOTION_FIELDS.items():
             if field_name not in values:
@@ -2794,10 +2798,11 @@ class TaskService:
                 raise RuntimeError(f"抖音部分结果入库来源或数值不一致：{label}")
             saved.append(f"{label}={actual:g}")
         missing = "、".join(label for field, label in MANUAL_DOUYIN_EMOTION_FIELDS.items() if field not in values)
+        missing_reason = str(result.get("missing_reason") or "作品未提供可核验数值")
         preserved = f"保留已有人工/Excel数据：{'、'.join(protected)}；" if protected else ""
         return (
             f"部分完成（{len(values)}/4项）：日期 {target_date}，作品 {video_id}；"
-            f"已入库：{'、'.join(saved)}；作品未提供可核验数值：{missing}，缺项未补值；"
+            f"已入库：{'、'.join(saved)}；{missing_reason}：{missing}，缺项未补值；"
             f"{preserved}本轮已结束，停止对同一文案重复转写。"
         )
 
