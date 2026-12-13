@@ -1,6 +1,7 @@
 ﻿<script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { loadHistoryWindow } from '../utils/historyWindow'
 
 import { createQuantStrategy, fetchIndexDashboard, fetchIndexOptions, fetchQuantStrategy, updateQuantStrategy } from '../api/stocks'
 import QuantIndexChart from '../components/QuantIndexChart.vue'
@@ -563,7 +564,16 @@ const saveError = ref('')
 const loadedStrategyNotes = ref('')
 const showParamsModal = ref(false)
 const loadedStrategyId = ref<number | null>(null)
-let activeDashboardToken = 0
+let dashboardController = new AbortController()
+onBeforeUnmount(() => dashboardController.abort())
+
+function beginDashboardRequest() {
+  dashboardController.abort()
+  dashboardController = new AbortController()
+  loading.value = false
+  return dashboardController.signal
+}
+
 const dashboardStatesByKey = ref<Record<string, IndexDashboardChunkState>>({})
 const strategyLoadMessage = ref('')
 const route = useRoute()
@@ -1227,8 +1237,11 @@ function mergeDashboardState(
 
 async function loadDashboardForIndex(targetCode: string) {
   if (!targetCode) return false
-  const token = ++activeDashboardToken
-  const stateKey = buildDashboardStateKey(targetMarket.value, targetCode)
+  const signal = beginDashboardRequest()
+  const market = targetMarket.value
+  const isCurrent = () => !signal.aborted && targetCode === indexCode.value && market === targetMarket.value
+  error.value = ''
+  const stateKey = buildDashboardStateKey(market, targetCode)
   const cached = dashboardStatesByKey.value[stateKey]
   if (cached) {
     applyDashboardState(targetCode, selectedIndexName.value, cached)
@@ -1237,7 +1250,6 @@ async function loadDashboardForIndex(targetCode: string) {
   loading.value = true
   loadingMoreHistory.value = false
   hasMoreHistory.value = false
-  error.value = ''
   emotionError.value = ''
   futuresBasisError.value = ''
   breadthError.value = ''
@@ -1249,20 +1261,21 @@ async function loadDashboardForIndex(targetCode: string) {
     const payload = await fetchIndexDashboard(targetCode, {
       startDate: monthsAgo(INDEX_DASHBOARD_CHUNK_MONTHS),
       mode: 'recent',
-      market: targetMarket.value,
+      market,
+      signal,
     })
-    if (token !== activeDashboardToken || targetCode !== indexCode.value) return false
+    if (!isCurrent()) return false
     applyDashboardState(targetCode, payload.index.name, buildDashboardChunkState(payload, payload.candles.length > 0))
     if (!payload.candles.length) {
       error.value = `${payload.index.name}暂无指数行情数据`
     }
     return true
   } catch (loadError) {
-    if (token !== activeDashboardToken || targetCode !== indexCode.value) return false
+    if (!isCurrent()) return false
     error.value = getErrorMessage(loadError)
     return false
   } finally {
-    if (token === activeDashboardToken && targetCode === indexCode.value) {
+    if (isCurrent()) {
       loading.value = false
     }
   }
@@ -1270,37 +1283,33 @@ async function loadDashboardForIndex(targetCode: string) {
 
 async function loadMoreDashboardHistory() {
   const targetCode = indexCode.value
-  if (!targetCode) return
-  const currentState = dashboardStatesByKey.value[buildDashboardStateKey(targetMarket.value, targetCode)]
-  if (!currentState?.earliestLoadedDate || !currentState.hasMoreHistory || currentState.pendingWindowKey) {
+  const market = targetMarket.value
+  const key = buildDashboardStateKey(market, targetCode)
+  const currentState = dashboardStatesByKey.value[key]
+  if (!targetCode || !currentState?.earliestLoadedDate || !currentState.hasMoreHistory || currentState.pendingWindowKey) {
     return
   }
 
-  const token = activeDashboardToken
+  const { signal } = dashboardController
   const endDate = shiftDays(currentState.earliestLoadedDate, -1)
   const startDate = shiftMonths(endDate, -INDEX_DASHBOARD_CHUNK_MONTHS)
-  const windowKey = `${startDate}:${endDate}`
-  applyDashboardState(targetCode, selectedIndexName.value, {
-    ...currentState,
-    pendingWindowKey: windowKey,
-  })
-
+  const isSelected = () => targetCode === indexCode.value && market === targetMarket.value
   try {
-    const payload = await fetchIndexDashboard(targetCode, {
-      startDate,
-      endDate,
-      mode: 'recent',
-      market: targetMarket.value,
+    await loadHistoryWindow({
+      cache: dashboardStatesByKey.value,
+      key,
+      windowKey: `${startDate}:${endDate}`,
+      signal,
+      apply: (state) => {
+        if (isSelected()) applyDashboardState(targetCode, selectedIndexName.value, state)
+      },
+      fetch: async () => {
+        const payload = await fetchIndexDashboard(targetCode, { startDate, endDate, mode: 'recent', market, signal })
+        return mergeDashboardState(currentState, payload)
+      },
     })
-    if (token !== activeDashboardToken || targetCode !== indexCode.value) return
-    applyDashboardState(targetCode, payload.index.name, mergeDashboardState(currentState, payload))
   } catch (loadError) {
-    if (token !== activeDashboardToken || targetCode !== indexCode.value) return
-    console.error(loadError)
-    applyDashboardState(targetCode, selectedIndexName.value, {
-      ...currentState,
-      pendingWindowKey: null,
-    })
+    if (!signal.aborted && isSelected()) console.error(loadError)
   }
 }
 
@@ -1473,57 +1482,40 @@ async function loadIndexOptionsForMarket(
   preferredCode?: string | null,
   fallbackToDefault = true,
 ) {
-  const options = await fetchIndexOptions(market)
-  indexOptions.value = options
-  const normalizedPreferredCode = String(preferredCode || '').trim()
-  if (normalizedPreferredCode && options.some((item) => item.code === normalizedPreferredCode)) {
-    indexCode.value = normalizedPreferredCode
-    return
+  const signal = beginDashboardRequest()
+  targetMarket.value = market
+  indexOptions.value = []
+  indexCode.value = ''
+  applyDashboardState('', '', null)
+  loading.value = true
+  error.value = ''
+  try {
+    const options = await fetchIndexOptions(market, signal)
+    if (signal.aborted) return false
+    indexOptions.value = options
+    const preferred = DEFAULT_INDEX_BY_MARKET[market]
+    const preferredCodeValue = String(preferredCode || '').trim()
+    const selected = preferredCodeValue ? options.find((item) => item.code === preferredCodeValue) : undefined
+    const fallback = fallbackToDefault
+      ? options.find((item) => item.code === preferred.code)
+        ?? options.find((item) => item.name === preferred.name)
+        ?? options[0]
+      : undefined
+    indexCode.value = selected?.code ?? fallback?.code ?? ''
+    if (!indexCode.value) error.value = '当前市场暂无可用指数'
+    return Boolean(indexCode.value)
+  } catch (loadError) {
+    if (!signal.aborted) error.value = getErrorMessage(loadError)
+    return false
+  } finally {
+    if (!signal.aborted) loading.value = false
   }
-  if (!fallbackToDefault) {
-    indexCode.value = ''
-    return
-  }
-  const preferred = DEFAULT_INDEX_BY_MARKET[market]
-  const defaultOption = options.find((item) => preferred.code ? item.code === preferred.code : item.name === preferred.name)
-    ?? options.find((item) => item.name === preferred.name)
-    ?? options[0]
-  indexCode.value = defaultOption?.code ?? ''
 }
 
 async function switchTargetMarket(nextMarket: QuantTargetMarket, preferredCode?: string | null) {
-  targetMarket.value = nextMarket
-  await loadIndexOptionsForMarket(nextMarket, preferredCode)
-  if (!indexCode.value) {
-    indexCandles.value = []
-    emotionPoints.value = []
-    cnMarketFearGreedPoints.value = []
-    cnBaifenweiFearGreedPoints.value = []
-    futuresBasisPoints.value = []
-    breadthPoints.value = []
-    vixPoints.value = []
-    relatedVixSeries.value = []
-    selfSentimentPoints.value = []
-    bearSwingPoints.value = []
-    riskStrategyPoints.value = []
-    usVixPoints.value = []
-    usFearGreedPoints.value = []
-    usHedgeProxyPoints.value = []
-    usPutCallPoints.value = []
-    cnOptionPutCallPoints.value = []
-    cnOptionFlowPutCallPoints.value = []
-    cnOptionSeries.value = []
-    cffexNetShortDeltaPoints.value = []
-    basisDeltaPoints.value = []
-    fundPurchaseLimitPoints.value = []
-    usTreasuryYieldPoints.value = []
-    usCreditSpreadPoints.value = []
-    supportsAuxiliaryPanels.value = nextMarket === 'cn'
-    supportsBasisPanel.value = nextMarket === 'cn'
-    error.value = '当前市场暂无可用指数'
-    return
+  if (await loadIndexOptionsForMarket(nextMarket, preferredCode)) {
+    await loadDashboardForIndex(indexCode.value)
   }
-  await loadDashboardForIndex(indexCode.value)
 }
 
 async function hydrateStrategyFromRoute() {
@@ -1535,26 +1527,18 @@ async function hydrateStrategyFromRoute() {
   saveError.value = ''
 
   try {
+    const request = dashboardController
     const strategy = await fetchQuantStrategy(strategyId)
+    if (request.signal.aborted || strategyId !== getStrategyIdFromRoute()) return
     if (strategy.strategy_engine !== 'snapshot' || strategy.strategy_type !== 'index') {
       error.value = '当前策略不是指数策略，无法加载到指数分析页面'
       return
     }
 
     const strategyMarket = (strategy.target_market ?? 'cn') as QuantTargetMarket
-    targetMarket.value = strategyMarket
-    await loadIndexOptionsForMarket(strategyMarket, strategy.target_code, false)
-    if (!indexOptions.value.some((item) => item.code === strategy.target_code)) {
-      error.value = '当前市场暂无可用指数'
-      return
-    }
-
-    indexCode.value = strategy.target_code
+    if (!(await loadIndexOptionsForMarket(strategyMarket, strategy.target_code, false))) return
     const loaded = await loadDashboardForIndex(strategy.target_code)
-    if (!loaded) {
-      error.value = error.value || '策略对应指数数据加载失败'
-      return
-    }
+    if (!loaded || strategyId !== getStrategyIdFromRoute()) return
 
     applyStrategyConfig(strategy)
     strategyLoadMessage.value = `已加载策略：${strategy.name}`
@@ -1567,12 +1551,7 @@ async function initializePage() {
   booting.value = true
   error.value = ''
   try {
-    await loadIndexOptionsForMarket(targetMarket.value)
-    if (!indexCode.value) {
-      error.value = '当前市场暂无可用指数'
-      return
-    }
-    await loadDashboardForIndex(indexCode.value)
+    await switchTargetMarket(targetMarket.value)
   } catch (loadError) {
     error.value = getErrorMessage(loadError)
   } finally {

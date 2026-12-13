@@ -1,31 +1,31 @@
 import { createRouter, createWebHistory } from 'vue-router'
-
-import AccountView from '../views/AccountView.vue'
-import BankLiquidityView from '../views/BankLiquidityView.vue'
-import HomeView from '../views/HomeView.vue'
-import LoginView from '../views/LoginView.vue'
-import MacroView from '../views/MacroView.vue'
-import MarketRegimeView from '../views/MarketRegimeView.vue'
-import MarketsView from '../views/MarketsView.vue'
-import ProgressView from '../views/ProgressView.vue'
-import QuantIndexView from '../views/QuantIndexView.vue'
-import QuantSequenceView from '../views/QuantSequenceView.vue'
-import QuantStockView from '../views/QuantStockView.vue'
-import QuantStrategiesView from '../views/QuantStrategiesView.vue'
-import QuantView from '../views/QuantView.vue'
-import ResearchView from '../views/ResearchView.vue'
-import AshareOutlookResearchView from '../views/AshareOutlookResearchView.vue'
-import RiskView from '../views/RiskView.vue'
-import Csi1000RiskView from '../views/Csi1000RiskView.vue'
-import Csi1000FuturesResearchView from '../views/Csi1000FuturesResearchView.vue'
-import VixOptionResearchView from '../views/VixOptionResearchView.vue'
-import StocksView from '../views/StocksView.vue'
-import TasksManageView from '../views/TasksManageView.vue'
-import TasksMonitorView from '../views/TasksMonitorView.vue'
-import TasksStrategiesView from '../views/TasksStrategiesView.vue'
-import TasksView from '../views/TasksView.vue'
 import { useAuthStore } from '../stores/auth'
 import { pinia } from '../stores'
+
+const AccountView = () => import('../views/AccountView.vue')
+const BankLiquidityView = () => import('../views/BankLiquidityView.vue')
+const HomeView = () => import('../views/HomeView.vue')
+const LoginView = () => import('../views/LoginView.vue')
+const MacroView = () => import('../views/MacroView.vue')
+const MarketRegimeView = () => import('../views/MarketRegimeView.vue')
+const MarketsView = () => import('../views/MarketsView.vue')
+const ProgressView = () => import('../views/ProgressView.vue')
+const QuantIndexView = () => import('../views/QuantIndexView.vue')
+const QuantSequenceView = () => import('../views/QuantSequenceView.vue')
+const QuantStockView = () => import('../views/QuantStockView.vue')
+const QuantStrategiesView = () => import('../views/QuantStrategiesView.vue')
+const QuantView = () => import('../views/QuantView.vue')
+const ResearchView = () => import('../views/ResearchView.vue')
+const AshareOutlookResearchView = () => import('../views/AshareOutlookResearchView.vue')
+const RiskView = () => import('../views/RiskView.vue')
+const Csi1000RiskView = () => import('../views/Csi1000RiskView.vue')
+const Csi1000FuturesResearchView = () => import('../views/Csi1000FuturesResearchView.vue')
+const VixOptionResearchView = () => import('../views/VixOptionResearchView.vue')
+const StocksView = () => import('../views/StocksView.vue')
+const TasksManageView = () => import('../views/TasksManageView.vue')
+const TasksMonitorView = () => import('../views/TasksMonitorView.vue')
+const TasksStrategiesView = () => import('../views/TasksStrategiesView.vue')
+const TasksView = () => import('../views/TasksView.vue')
 
 export const router = createRouter({
   history: createWebHistory(),

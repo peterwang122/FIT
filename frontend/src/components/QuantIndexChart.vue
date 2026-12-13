@@ -890,29 +890,14 @@ const quantDataset = computed(() =>
 
 const indicatorPayload = computed(() => quantDataset.value.chart)
 
-const emotionSeriesData = computed(() => {
-  if (activeEmotionMetric.value === 'marketFearGreed') {
-    return props.cnMarketFearGreedPoints
-      .filter((item) => Number.isFinite(Number(item.fear_greed_value)))
-      .map((item) => ({
-        time: item.trade_date as Time,
-        rawDate: item.trade_date,
-        value: Number(item.fear_greed_value),
-      }))
-  }
-  if (activeEmotionMetric.value === 'baifenweiFearGreed') {
-    return props.cnBaifenweiFearGreedPoints
-      .filter((item) => Number.isFinite(Number(item.fear_greed_value)))
-      .map((item) => ({
-        time: item.trade_date as Time,
-        rawDate: item.trade_date,
-        value: Number(item.fear_greed_value),
-      }))
-  }
-  return (quantDataset.value.emotion?.data ?? []).map((item) => ({
-    time: item.time as Time,
-    rawDate: item.time,
-    value: item.value ?? 50,
+const emotionSeriesData = computed<QuantLinePoint[]>(() => {
+  if (activeEmotionMetric.value === 'index') return quantDataset.value.emotion?.data ?? []
+  const points = activeEmotionMetric.value === 'marketFearGreed'
+    ? props.cnMarketFearGreedPoints
+    : props.cnBaifenweiFearGreedPoints
+  return points.map((item) => ({
+    time: item.trade_date,
+    value: Number.isFinite(item.fear_greed_value) ? item.fear_greed_value : null,
   }))
 })
 
@@ -2427,11 +2412,7 @@ const indicatorValueMaps = computed(() => {
     },
     rsi: buildValueMap(payload.rsi.data),
     wr: buildValueMap(payload.wr.data),
-    emotion: new Map(
-      emotionSeriesData.value
-        .filter((item) => Number.isFinite(Number(item.value)))
-        .map((item) => [item.rawDate, Number(item.value)]),
-    ),
+    emotion: buildValueMap(emotionSeriesData.value),
     basis: {
       main: buildValueMap(quantDataset.value.basis?.main.data ?? []),
       adjusted: buildValueMap(quantDataset.value.basis?.adjusted?.data ?? []),
@@ -3486,8 +3467,8 @@ function updateAllSeries() {
   if (isSubPanelVisible('emotion')) {
     if (!emotionSeries) return
     emotionSeries.applyOptions({ color: activeEmotionColor.value })
-    emotionSeries.setData(emotionSeriesData.value.map((item) => ({ time: item.time, value: item.value })))
-    panelValueMaps.set('emotion', new Map(emotionSeriesData.value.map((item) => [item.rawDate, item.value])))
+    emotionSeries.setData(toLineData(emotionSeriesData.value))
+    panelValueMaps.set('emotion', buildValueMap(emotionSeriesData.value))
   } else {
     panelValueMaps.delete('emotion')
   }

@@ -6,7 +6,7 @@ from datetime import date, datetime, time, timedelta
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -21,6 +21,7 @@ from app.services.stock_service import StockService
 from app.tasks.collector import run_daily_collection_request, run_index_daily_collection_request, run_stock_hfq_collection_request
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+DELIVERY_ANOMALY_AGE = timedelta(minutes=15)
 SCHEDULE_TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 HK_INDEX_ALL_CODE = "ALL_HK_INDEX"
 US_INDEX_ALL_CODE = "ALL_US_INDEX"
@@ -1830,6 +1831,55 @@ class TaskService:
             "target_email": target_email,
         }
 
+    def _serialize_tasks_with_delivery_anomalies(self, items: list[ScheduledTask]) -> list[dict]:
+        """Check only the caller's already-authorized tasks, without contacting the broker."""
+        if not items:
+            return []
+        tasks = [self._serialize_task(item) for item in items]
+        # Manual emotion entry also creates a queued manual run but never uses Celery.
+        # Until those records are distinguishable, exclude manual runs for that collector.
+        manual_entry_ids = [
+            task["id"] for task in tasks if task["collector_key"] == "douyin_coze_emotion_daily"
+        ]
+        now = self._now()
+        run = ScheduledTaskRun
+        candidates = select(
+            run.scheduled_task_id,
+            run.id,
+            run.created_at,
+            func.count().over(partition_by=run.scheduled_task_id).label("run_count"),
+            func.row_number().over(
+                partition_by=run.scheduled_task_id,
+                order_by=(run.created_at, run.id),
+            ).label("position"),
+        ).where(
+            run.scheduled_task_id.in_([task["id"] for task in tasks]),
+            run.trigger_type.in_(("schedule", "manual")),
+            run.status == "queued",
+            run.started_at.is_(None),
+            run.finished_at.is_(None),
+            or_(run.celery_task_id.is_(None), func.trim(run.celery_task_id) == ""),
+            run.scheduled_for <= now,
+            run.created_at <= now - DELIVERY_ANOMALY_AGE,
+        )
+        if manual_entry_ids:
+            candidates = candidates.where(
+                or_(run.trigger_type == "schedule", run.scheduled_task_id.not_in(manual_entry_ids))
+            )
+        ranked = candidates.subquery()
+        rows = self.db.execute(select(ranked).where(ranked.c.position == 1))
+        anomalies = {
+            row.scheduled_task_id: {
+                "count": row.run_count,
+                "oldest_run_id": row.id,
+                "oldest_queued_at": row.created_at,
+            }
+            for row in rows
+        }
+        for task in tasks:
+            task["delivery_anomaly"] = anomalies.get(task["id"])
+        return tasks
+
     def list_tasks(self, owner_user_id: int) -> list[dict]:
         items = (
             self.db.query(ScheduledTask)
@@ -1842,13 +1892,13 @@ class TaskService:
             reconciled = self._reconcile_stale_last_run_state(item) or reconciled
         if reconciled:
             self.db.commit()
-        return [self._serialize_task(item) for item in items]
+        return self._serialize_tasks_with_delivery_anomalies(items)
 
     def get_task(self, task_id: int, owner_user_id: int) -> dict:
         item = self._get_owned_task(task_id, owner_user_id)
         if self._reconcile_stale_last_run_state(item):
             self.db.commit()
-        return self._serialize_task(item)
+        return self._serialize_tasks_with_delivery_anomalies([item])[0]
 
     def create_task(self, payload: dict, current_user: User) -> dict:
         market_scope, config_json = self._build_config(

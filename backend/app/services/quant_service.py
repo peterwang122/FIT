@@ -14,6 +14,8 @@ from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.models.quant_strategy_config import QuantStrategyConfig
 from app.models.user import User
+from app.services.market_calendar_service import MarketCalendarService
+from app.services.market_scan_backtest import ENGINE_VERSION, ScanPriceChanged, simulate_portfolio
 from app.services.notification_service import NotificationService
 from app.services.stock_service import FUTURES_BASIS_SYMBOL_MAP, StockService
 from app.services.vix_option_strategy_trade_service import VixOptionStrategyTradeService
@@ -222,12 +224,12 @@ STOCK_STRATEGY_FILTER_KEYS = [
 ]
 INDEX_BREADTH_CACHE_KEY = "fit:quant:index_breadth:v3"
 INDEX_BREADTH_CACHE_TTL_SECONDS = 600
-INDEX_DASHBOARD_CACHE_KEY_PREFIX = "fit:quant:index_dashboard:v34"
+INDEX_DASHBOARD_CACHE_KEY_PREFIX = "fit:quant:index_dashboard:v35"
 INDEX_DASHBOARD_CACHE_TTL_SECONDS = 600
 RISK_DASHBOARD_CACHE_KEY_PREFIX = "fit:quant:risk_dashboard:v11"
 RISK_DASHBOARD_EVIDENCE_CACHE_KEY_PREFIX = "fit:quant:risk_dashboard:evidence:v11"
 RISK_DASHBOARD_CACHE_TTL_SECONDS = 600
-STRATEGY_TARGET_CHART_CACHE_KEY_PREFIX = "fit:quant:strategy_target_chart:v1"
+STRATEGY_TARGET_CHART_CACHE_KEY_PREFIX = "fit:quant:strategy_target_chart:v2"
 STRATEGY_TARGET_CHART_CACHE_TTL_SECONDS = 300
 CSI1000_RISK_INDEX_CODE = "sh000852"
 CSI1000_RISK_INDEX_NAME = "中证1000"
@@ -1157,6 +1159,8 @@ class QuantService:
             else f"{INDEX_DASHBOARD_CACHE_KEY_PREFIX}:*"
         )
         cache_keys = list(redis_client.scan_iter(pattern))
+        # Fixed-strategy charts also contain derived dashboard signals.
+        cache_keys.extend(redis_client.scan_iter(f"{STRATEGY_TARGET_CHART_CACHE_KEY_PREFIX}:*"))
         if not normalized_market or normalized_market == "cn":
             cache_keys.extend(redis_client.scan_iter(f"{RISK_DASHBOARD_CACHE_KEY_PREFIX}:*"))
             cache_keys.extend(
@@ -2005,8 +2009,8 @@ class QuantService:
             return set()
         try:
             return {str(column.get("name") or "").strip() for column in inspect(bind).get_columns(table_name)}
-        except SQLAlchemyError:
-            return set()
+        except SQLAlchemyError as exc:
+            raise RuntimeError("指数看板字段暂时无法读取，请稍后重试") from exc
 
     def _optional_index_dashboard_selects(
         self,
@@ -4299,10 +4303,14 @@ class QuantService:
 
         using_explicit_window = start_date is not None or end_date is not None
         response_mode = "window" if using_explicit_window else normalized_mode
+        resolved_start_date = start_date
+        if resolved_start_date is None and normalized_mode == "recent":
+            resolved_start_date = self._resolve_recent_index_start_date(normalized_index_code, normalized_market)
 
         cache_key = (
-            f"{INDEX_DASHBOARD_CACHE_KEY_PREFIX}:{normalized_market}:{normalized_index_code}:{response_mode}:"
-            f"{start_date.isoformat() if start_date else 'none'}:"
+            f"{INDEX_DASHBOARD_CACHE_KEY_PREFIX}:{normalized_market}:{normalized_index_code}:"
+            f"{normalized_mode}:{response_mode}:"
+            f"{resolved_start_date.isoformat() if resolved_start_date else 'none'}:"
             f"{end_date.isoformat() if end_date else 'none'}"
         )
         if normalized_market == "cn" and normalized_index_code == "sh000905":
@@ -4315,10 +4323,6 @@ class QuantService:
                     return payload
             except json.JSONDecodeError:
                 pass
-
-        resolved_start_date = start_date
-        if resolved_start_date is None and normalized_mode == "recent":
-            resolved_start_date = self._resolve_recent_index_start_date(normalized_index_code, normalized_market)
 
         candles = self.stock_service.list_index_daily_kline(
             index_code=normalized_index_code,
@@ -4573,11 +4577,7 @@ class QuantService:
             )
             return result
 
-        try:
-            self._ensure_index_dashboard_table_ready()
-            rows = self._load_precomputed_index_indicator_rows(auxiliary_source_name)
-        except SQLAlchemyError as exc:
-            raise RuntimeError("failed to load precomputed quant index dashboard data") from exc
+        rows = self._load_precomputed_index_indicator_rows(auxiliary_source_name)
 
         if resolved_start_date is not None:
             rows = [row for row in rows if row.get("trade_date") is not None and row["trade_date"] >= resolved_start_date]
@@ -4623,11 +4623,9 @@ class QuantService:
             "range_mode": response_mode,
             "candles": candles,
             "emotion_points": [
-                {
-                    "trade_date": row["trade_date"],
-                    "value": _to_float(row.get("emotion_value")) or 50.0,
-                }
+                {"trade_date": row["trade_date"], "value": value}
                 for row in rows
+                if (value := _finite_float(row.get("emotion_value"))) is not None
             ],
             "cn_market_fear_greed_points": [
                 {
@@ -4938,8 +4936,8 @@ class QuantService:
     ) -> list[dict]:
         try:
             self._ensure_index_dashboard_table_ready()
-        except RuntimeError:
-            return []
+        except (RuntimeError, SQLAlchemyError) as exc:
+            raise RuntimeError("指数看板暂时无法读取，请稍后重试") from exc
         source_name = self._resolve_index_auxiliary_source_name(symbol_name)
         optional_selects = self._optional_index_dashboard_selects(required_filter_keys)
 
@@ -4960,8 +4958,9 @@ class QuantService:
         )
         try:
             return [dict(row) for row in self.db.execute(sql, {"index_name": source_name}).mappings().all()]
-        except SQLAlchemyError:
-            return []
+        except SQLAlchemyError as exc:
+            # A failed read cannot serve as a valid empty result or trigger fallback data.
+            raise RuntimeError("指数看板暂时无法读取，请稍后重试") from exc
 
     def _build_basis_value_by_date(self, symbol_name: str) -> tuple[dict[str, float], dict[str, float]]:
         source_name = self._resolve_index_auxiliary_source_name(symbol_name)
@@ -5105,7 +5104,9 @@ class QuantService:
             # Parse it once per date instead of once per field to keep strategy charts fast.
             for item in precomputed_rows:
                 trade_date = _date_text(item["trade_date"])
-                emotion_map[trade_date] = _to_float(item.get("emotion_value")) or 50.0
+                emotion_value = _finite_float(item.get("emotion_value"))
+                if emotion_value is not None:
+                    emotion_map[trade_date] = emotion_value
                 basis_main_map[trade_date] = _to_float(item.get("main_basis")) or 0.0
                 basis_month_map[trade_date] = _to_float(item.get("month_basis")) or 0.0
                 breadth_map[trade_date] = _to_float(item.get("up_ratio_pct")) or 0.0
@@ -5357,7 +5358,7 @@ class QuantService:
                     "values": {
                         **bear_values.get(trade_date, {}),
                         **csi500_values.get(trade_date, {}),
-                        "emotion": emotion_map.get(trade_date, 50.0),
+                        "emotion": emotion_map.get(trade_date),
                         "cn-market-fear-greed": cn_market_fear_greed_map.get(trade_date),
                         **{
                             filter_key: value_map.get(trade_date)
@@ -6173,7 +6174,9 @@ class QuantService:
             return True
         return signal_rank < active_sell_rank
 
-    def _build_market_scan_events(self, payload: dict) -> tuple[dict, list[dict]]:
+    def _build_market_scan_events(
+        self, payload: dict, *, for_notification: bool = False
+    ) -> tuple[dict, list[dict]]:
         normalized_payload = self._normalize_scan_payload(payload)
         requires_full_price_history = self._sequence_groups_require_full_price_history(
             normalized_payload["buy_sequence_groups"]
@@ -6192,7 +6195,7 @@ class QuantService:
         uses_dynamic_sell = isinstance(sell_trigger, dict) and bool(sell_trigger.get("enabled"))
         query_end_date = (
             normalized_payload["scan_end_date"] + timedelta(days=30)
-            if uses_dynamic_sell
+            if uses_dynamic_sell and not for_notification
             else normalized_payload["scan_end_date"]
         )
         if strategy_type == "stock":
@@ -6229,7 +6232,21 @@ class QuantService:
         scan_start_date_text = normalized_payload["scan_start_date"].isoformat()
         scan_end_date_text = normalized_payload["scan_end_date"].isoformat()
 
+        if for_notification:
+            market_values = {
+                "market-breadth-up-pct": breadth_by_date.get(scan_end_date_text),
+                **macro_by_date.get(scan_end_date_text, {}),
+            }
+            for group in normalized_payload["buy_sequence_groups"]:
+                for condition in group["conditions"]:
+                    key = condition["series_key"]
+                    if key == "market-breadth-up-pct" or key in SEQUENCE_STRATEGY_MARKET_MACRO_SERIES_KEYS:
+                        value = market_values.get(key)
+                        if value is None or not isfinite(value):
+                            raise ValueError(f"通知基准日缺少策略所需的市场指标（{key}）")
+
         matched_events: list[dict] = []
+        has_basis_quotes = False
 
         for target_code, target_payload in sorted(scan_universe.items()):
             if strategy_type == "stock" and not self._scan_board_is_allowed(target_payload.get("board"), board_filters):
@@ -6237,6 +6254,14 @@ class QuantService:
             target_candles = target_payload.get("candles") or []
             if not target_candles:
                 continue
+            if for_notification:
+                if _date_text(target_candles[-1]["trade_date"]) > scan_end_date_text:
+                    target_candles = [
+                        row for row in target_candles if _date_text(row["trade_date"]) <= scan_end_date_text
+                    ]
+                if not target_candles or _date_text(target_candles[-1]["trade_date"]) != scan_end_date_text:
+                    continue
+                has_basis_quotes = True
             snapshots = self._build_scan_snapshots(
                 target_candles,
                 breadth_by_date,
@@ -6407,6 +6432,8 @@ class QuantService:
                 if tradable and sell_rank is not None:
                     active_sell_rank = sell_rank
 
+        if for_notification and not has_basis_quotes:
+            raise ValueError("通知基准日缺少扫描范围内的行情")
         matched_events.sort(key=lambda item: (item["signal_date"], item["target_code"], item["event_id"]))
         return normalized_payload, matched_events
 
@@ -6481,7 +6508,6 @@ class QuantService:
         )
         candidate_execution_events: list[dict] = []
         execution_events: list[dict] = []
-        events_by_target: dict[str, list[dict]] = defaultdict(list)
         output_events: list[dict] = []
         trade_config = normalized_payload["scan_trade_config"]
         initial_capital = float(trade_config["initial_capital"])
@@ -6526,6 +6552,9 @@ class QuantService:
                 else str(normalized_payload["scan_trade_config"]["sell_price_basis"])
             )
             sell_rank = (sell_date, self._scan_execution_order(sell_basis))
+            if sell_rank <= buy_rank:
+                event["skip_reason"] = "invalid_trade_plan"
+                continue
             if self._scan_event_is_during_open_position(
                 signal_rank=signal_rank,
                 buy_rank=buy_rank,
@@ -6534,91 +6563,30 @@ class QuantService:
                 event["skip_reason"] = "duplicate_open_position"
                 continue
             execution_events.append(event)
-            events_by_target[target_code].append(event)
             active_sell_rank_by_target[target_code] = sell_rank
 
-        cash = initial_capital
-        open_positions: list[dict] = []
-        event_by_id = {event["event_id"]: event for event in output_events}
-        all_dates: set[str] = set()
-
-        for target_code, target_events in events_by_target.items():
-            candle_map = {candle["trade_date"]: candle for candle in candles_by_target.get(target_code, [])}
-            if not candle_map:
-                continue
-            min_date = min(event["buy_date"] for event in target_events if event.get("buy_date"))
-            max_date = max(event["sell_date"] for event in target_events if event.get("sell_date"))
-            for candle in candles_by_target.get(target_code, []):
-                trade_date = candle["trade_date"]
-                if min_date <= trade_date <= max_date:
-                    all_dates.add(trade_date)
-
-        sorted_dates = sorted(all_dates)
-        date_to_buys: dict[str, list[dict]] = defaultdict(list)
-        date_to_sells: dict[str, list[dict]] = defaultdict(list)
+        # 扫描仅支持境内股票与 ETF。盘中已清仓的事件无需检查跨日行情。
+        overnight = [event for event in execution_events if event["buy_date"] < event["sell_date"]]
+        sessions = set()
+        if overnight:
+            sessions = MarketCalendarService().cn_stock_session_dates(
+                date.fromisoformat(min(event["buy_date"] for event in overnight)),
+                date.fromisoformat(max(event["sell_date"] for event in overnight)),
+            )
+        fills, balances = simulate_portfolio(
+            execution_events,
+            trade_config,
+            candles_by_target,
+            sessions,
+            cash_tolerance=OPTIMIZATION_TOLERANCE,
+        )
         for event in execution_events:
-            date_to_buys[str(event["buy_date"])].append(event)
-            date_to_sells[str(event["sell_date"])].append(event)
-
-        for items in date_to_buys.values():
-            items.sort(key=lambda item: (item["target_code"], item["event_id"]))
-        for items in date_to_sells.values():
-            items.sort(key=lambda item: (item["target_code"], item["event_id"]))
-
-        candle_maps = {
-            target_code: {candle["trade_date"]: candle for candle in rows}
-            for target_code, rows in candles_by_target.items()
-        }
+            event.update(fills[event["event_id"]])
 
         points: list[dict] = []
-        peak_nav = 0.0
+        peak_nav = initial_capital
         max_drawdown_pct = 0.0
-
-        for trade_date in sorted_dates:
-            for position in list(open_positions):
-                if position["sell_date"] != trade_date:
-                    continue
-                cash += position["quantity"] * position["sell_price"]
-                event_item = event_by_id[position["event_id"]]
-                event_item["executed"] = True
-                event_item["actual_sell_amount"] = _round_metric(position["quantity"] * position["sell_price"])
-                event_item["pnl_amount"] = _round_metric(event_item["actual_sell_amount"] - position["actual_buy_amount"])
-                event_item["return_pct"] = _round_metric(
-                    ((event_item["actual_sell_amount"] / position["actual_buy_amount"]) - 1) * 100
-                    if position["actual_buy_amount"] > 0
-                    else 0.0
-                )
-                open_positions.remove(position)
-
-            for event in date_to_buys.get(trade_date, []):
-                planned_buy_amount = float(event.get("planned_buy_amount") or 0)
-                planned_quantity = int(event.get("planned_quantity") or 0)
-                if planned_buy_amount <= 0 or planned_quantity <= 0:
-                    event["skip_reason"] = "invalid_trade_plan"
-                    continue
-                if planned_buy_amount > cash + OPTIMIZATION_TOLERANCE:
-                    event["skip_reason"] = "insufficient_cash"
-                    continue
-                cash -= planned_buy_amount
-                event["actual_quantity"] = planned_quantity
-                event["actual_buy_amount"] = _round_metric(planned_buy_amount)
-                open_positions.append(
-                    {
-                        "event_id": event["event_id"],
-                        "target_code": event["target_code"],
-                        "quantity": planned_quantity,
-                        "sell_date": event["sell_date"],
-                        "sell_price": float(event["sell_price"]),
-                        "actual_buy_amount": float(event["actual_buy_amount"]),
-                    }
-                )
-
-            position_value = 0.0
-            for position in open_positions:
-                candle = candle_maps.get(position["target_code"], {}).get(trade_date)
-                if candle is None:
-                    continue
-                position_value += position["quantity"] * float(candle["close"])
+        for trade_date, cash, position_value in balances:
             nav = cash + position_value
             position_pct = max(min((position_value / nav) if nav > 0 else 0.0, 1.0), 0.0)
             points.append(
@@ -6734,15 +6702,29 @@ class QuantService:
         explicit_selected_event_ids = [
             str(item).strip() for item in (payload.get("selected_event_ids") or []) if str(item).strip()
         ]
+        snapshot = scan_result["normalized_payload"]
+        preview_config = self._normalize_scan_trade_config(snapshot.get("scan_trade_config") or {})
+        overrides = payload.get("scan_trade_config") or {}
+        merged = {**preview_config, **overrides}
+        if isinstance(overrides.get("sell_trigger"), dict):
+            merged["sell_trigger"] = {**(preview_config["sell_trigger"] or {}), **overrides["sell_trigger"]}
+        try:
+            trade_config = self._normalize_scan_trade_config(merged)
+        except ValueError as exc:
+            raise ValueError("回测交易配置无效，请核对参数后重新扫描。") from exc
+        # 初始资金只影响资金分配。股数、成交时点和价格已在预览时确定。
+        ignored = {"initial_capital"}
+        if preview_config["sell_trigger"]:
+            ignored.add("sell_offset_trading_days")
+        if snapshot["strategy_type"] == "etf":
+            ignored.add("board_filters")
+        if any(trade_config[key] != value for key, value in preview_config.items() if key not in ignored):
+            raise ValueError("交易参数与扫描预览不一致，请重新扫描后再回测。")
         normalized_payload = {
-            "strategy_type": scan_result["normalized_payload"]["strategy_type"],
-            "indicator_params": scan_result["normalized_payload"].get("indicator_params") or {},
-            "buy_sequence_groups": scan_result["normalized_payload"]["buy_sequence_groups"],
-            "scan_trade_config": self._normalize_scan_trade_config(
-                payload.get("scan_trade_config") or scan_result["normalized_payload"].get("scan_trade_config") or {}
-            ),
-            "scan_start_date": date.fromisoformat(scan_result["normalized_payload"]["scan_start_date"]),
-            "scan_end_date": date.fromisoformat(scan_result["normalized_payload"]["scan_end_date"]),
+            **snapshot,
+            "scan_trade_config": trade_config,
+            "scan_start_date": date.fromisoformat(snapshot["scan_start_date"]),
+            "scan_end_date": date.fromisoformat(snapshot["scan_end_date"]),
         }
         matched_events = list(scan_result["matched_events"])
         excluded_id_set = set(excluded_event_ids)
@@ -6766,14 +6748,19 @@ class QuantService:
             normalized_payload["strategy_type"],
             selected_events,
         )
-        result = self._simulate_market_scan_backtest(
-            normalized_payload=normalized_payload,
-            matched_events=matched_events,
-            use_all_events=use_all_events,
-            excluded_event_ids=excluded_event_ids,
-            selected_event_ids=explicit_selected_event_ids,
-            candles_by_target=candles_by_target,
-        )
+        try:
+            result = self._simulate_market_scan_backtest(
+                normalized_payload=normalized_payload,
+                matched_events=matched_events,
+                use_all_events=use_all_events,
+                excluded_event_ids=excluded_event_ids,
+                selected_event_ids=explicit_selected_event_ids,
+                candles_by_target=candles_by_target,
+            )
+        except ScanPriceChanged:
+            # 扫描 ID 按参数生成，不清除此用户的旧快照会让重扫继续命中过期价格。
+            redis_client.delete(self._scan_result_cache_key(scan_result_id))
+            raise
         page_payload = self._paginate_scan_events(
             result["matched_events"],
             page=payload.get("page"),
@@ -6781,6 +6768,7 @@ class QuantService:
         )
         return {
             "scan_result_id": scan_result_id,
+            "engine_version": ENGINE_VERSION,
             "strategy_type": normalized_payload["strategy_type"],
             "matched_events": page_payload["matched_events"],
             "total_event_count": page_payload["total_event_count"],
@@ -7480,6 +7468,13 @@ class QuantService:
         target_code: str | None = None,
     ) -> dict:
         strategy = self._get_owned_strategy(strategy_id, owner_user_id)
+        # A rescan after a price correction has the same parameter-based ID.
+        # Always check the current snapshot and load the current candles.
+        if (
+            self._normalize_strategy_engine(strategy.strategy_engine) == "sequence"
+            and self._normalize_sequence_mode(strategy.sequence_mode) == "market_scan"
+        ):
+            return self._get_market_scan_target_chart(strategy, owner_user_id, scan_result_id, target_code)
         cache_key = None
         strategy_updated_at = getattr(strategy, "updated_at", None)
         if strategy_updated_at is not None:
@@ -7508,24 +7503,6 @@ class QuantService:
                     cached_payload = None
                 if isinstance(cached_payload, dict):
                     return cached_payload
-
-        if (
-            self._normalize_strategy_engine(strategy.strategy_engine) == "sequence"
-            and self._normalize_sequence_mode(strategy.sequence_mode) == "market_scan"
-        ):
-            result = self._get_market_scan_target_chart(
-                strategy,
-                owner_user_id,
-                scan_result_id,
-                target_code,
-            )
-            if cache_key:
-                redis_client.set(
-                    cache_key,
-                    json.dumps(result, ensure_ascii=False, default=str),
-                    ex=STRATEGY_TARGET_CHART_CACHE_TTL_SECONDS,
-                )
-            return result
 
         candles, snapshots = self._load_fixed_strategy_target_chart(strategy)
         risk_points = []
@@ -7801,229 +7778,55 @@ class QuantService:
         basis_trade_date: date | None = None,
     ) -> list[dict]:
         return self._list_strategy_notification_summaries_fixed(strategy_ids, owner_user_id, basis_trade_date)
-        """
-        if not strategy_ids:
-            return []
 
-        owned_items = (
-            self.db.query(QuantStrategyConfig)
-            .filter(
-                QuantStrategyConfig.owner_user_id == owner_user_id,
-                QuantStrategyConfig.id.in_(strategy_ids),
-            )
-            .all()
-        )
-        strategy_map = {item.id: item for item in owned_items}
-        results: list[dict] = []
+    def _scan_notification_summary(
+        self, strategy: QuantStrategyConfig, basis_trade_date: date | None
+    ) -> dict:
+        summary = {
+            "strategy_id": strategy.id,
+            "strategy_name": strategy.name,
+            "target_name": strategy.target_name,
+            "latest_trade_date": "-",
+            "signal": None,
+        }
+        payload = self._build_market_scan_payload_from_strategy(strategy)
+        try:
+            start = self._parse_optional_date(payload["scan_start_date"])
+            end = self._parse_optional_date(payload["scan_end_date"])
+        except ValueError:
+            start = end = None
+        if start is None or end is None or start > end:
+            return {**summary, "signal_text": "数据不完整", "note": "请核对策略的扫描起止日期"}
+        basis = basis_trade_date or end
+        if basis < start or basis > end:
+            status = "未开始" if basis < start else "已结束"
+            return {**summary, "signal_text": status, "note": f"扫描区间{status}（{start} 至 {end}）"}
 
-        for strategy_id in strategy_ids:
-            item = strategy_map.get(strategy_id)
-            if item is None:
-                results.append(
-                    {
-                        "strategy_id": strategy_id,
-                        "strategy_name": f"策略#{strategy_id}",
-                        "target_name": "-",
-                        "latest_trade_date": "-",
-                        "signal": None,
-                        "signal_text": "无操作",
-                        "note": "策略不存在或不再属于当前用户",
-                    }
-                )
-                continue
+        # Use the full event set as of the notification date. Interactive previews
+        # are paginated and can include later prices for a dynamic exit.
+        payload["scan_end_date"] = basis
+        try:
+            # Roll back only this strategy's failed read, without losing the
+            # enclosing task transaction or suppressing other strategies.
+            with self.db.begin_nested():
+                _, events = self._build_market_scan_events(payload, for_notification=True)
+        except SQLAlchemyError:
+            return {**summary, "signal_text": "数据不完整", "note": "扫描行情暂时无法读取，请稍后重试"}
+        except ValueError as exc:
+            return {**summary, "signal_text": "数据不完整", "note": f"未能完成扫描，{exc}"}
 
-            strategy_engine = self._normalize_strategy_engine(item.strategy_engine)
-            sequence_mode = self._normalize_sequence_mode(item.sequence_mode)
-            if strategy_engine == "risk":
-                definition = self._risk_strategy_definition(item)
-                rows = self._load_precomputed_index_indicator_rows(item.target_name)
-                if basis_trade_date is not None:
-                    rows = [
-                        row
-                        for row in rows
-                        if row.get("trade_date") is not None
-                        and row["trade_date"] <= basis_trade_date
-                    ]
-                row = rows[-1] if rows else None
-                if definition is None or row is None:
-                    results.append(
-                        {
-                            "strategy_id": item.id,
-                            "strategy_name": item.name,
-                            "target_name": item.target_name,
-                            "latest_trade_date": "-",
-                            "signal": None,
-                            "signal_text": "数据不完整",
-                            "note": "风险状态缺少可用看板数据",
-                            "is_risk": True,
-                        }
-                    )
-                    continue
-
-                point = self._build_risk_strategy_point_payload(row)
-                state = self._to_optional_bool(row.get(definition["column"]))
-                component_payload = point.get("components", {}).get(
-                    definition["component_key"], {}
-                )
-                if not isinstance(component_payload, dict):
-                    component_payload = {}
-                matched_labels = [
-                    str(component.get("label") or "").strip()
-                    for component in component_payload.get("components", [])
-                    if isinstance(component, dict) and component.get("matched") is True
-                ]
-                missing_reasons = [
-                    str(component.get("missing_reason") or "").strip()
-                    for component in component_payload.get("components", [])
-                    if isinstance(component, dict) and component.get("missing_reason")
-                ]
-                if definition["key"] == "global_shock":
-                    mode = str(point.get("global_mode") or "").strip()
-                    mode_label = self._global_mode_label(mode)
-                    if state is True and mode_label:
-                        matched_labels = [f"命中模式：{mode_label}"]
-                if state is True:
-                    signal_text = "风险命中"
-                    note = "；".join(filter(None, matched_labels)) or "风险条件全部满足"
-                elif state is False:
-                    signal_text = "风险解除"
-                    note = "当日条件不满足，风险状态已立即解除"
-                else:
-                    signal_text = "数据不完整"
-                    note = "；".join(filter(None, missing_reasons)) or "关键输入不足，未判断状态"
-                results.append(
-                    {
-                        "strategy_id": item.id,
-                        "strategy_name": item.name,
-                        "target_name": item.target_name,
-                        "latest_trade_date": _date_text(row.get("trade_date")),
-                        "signal": "risk" if state is True else None,
-                        "signal_text": signal_text,
-                        "note": note,
-                        "is_risk": True,
-                        "risk_state": state,
-                        "risk_score": _to_float(row.get(definition["score_column"])),
-                        "risk_mode": point.get("global_mode"),
-                    }
-                )
-                continue
-            if strategy_engine == "sequence" and sequence_mode == "market_scan":
-                scan_payload = {
-                    "strategy_type": item.strategy_type,
-                    "buy_sequence_groups": item.buy_sequence_groups or [],
-                    "scan_trade_config": item.scan_trade_config or {},
-                    "start_date": item.start_date,
-                }
-                scan_result = self.preview_market_scan(scan_payload, int(item.owner_user_id or 0))
-                basis_date_text = basis_trade_date.isoformat() if basis_trade_date else None
-                candidate_events = scan_result["matched_events"]
-                if basis_date_text:
-                    candidate_events = [
-                        event for event in candidate_events if str(event.get("signal_date")) <= basis_date_text
-                    ]
-                latest_trade_date = "-"
-                signal = None
-                note = "当日无操作"
-                if candidate_events:
-                    latest_trade_date = max(str(event["signal_date"]) for event in candidate_events)
-                    today_events = [event for event in candidate_events if str(event["signal_date"]) == latest_trade_date]
-                    if today_events:
-                        signal = "blue"
-                        sample_targets = "、".join(
-                            sorted({str(event["target_name"]) for event in today_events if event.get("target_name")})[:3]
-                        )
-                        note = f"当日新命中 {len(today_events)} 条事件{f'：包含 {sample_targets}' if sample_targets else ''}"
-                results.append(
-                    {
-                        "strategy_id": item.id,
-                        "strategy_name": item.name,
-                        "target_name": item.target_name,
-                        "latest_trade_date": latest_trade_date,
-                        "signal": signal,
-                        "signal_text": "蓝色" if signal else "无操作",
-                        "note": note,
-                    }
-                )
-                continue
-
-            if strategy_engine == "sequence":
-                snapshots = self._build_sequence_snapshots(item)
-            else:
-                if item.strategy_type == "index":
-                    signal_candles = self.stock_service.list_index_daily_kline(
-                        item.target_code,
-                        market=self._normalize_target_market(getattr(item, "target_market", "cn")),
-                    )
-                    snapshots = self._build_index_snapshots_for_market(
-                        self._normalize_target_market(getattr(item, "target_market", "cn")),
-                        item.target_code,
-                        item.target_name,
-                        item.indicator_params or {},
-                        signal_candles,
-                    )
-                else:
-                    signal_candles = self.stock_service.list_hfq_daily_kline(item.target_code)
-                    snapshots = self._build_stock_snapshots(item.indicator_params or {}, signal_candles)
-
-            if not snapshots:
-                results.append(
-                    {
-                        "strategy_id": item.id,
-                        "strategy_name": item.name,
-                        "target_name": item.target_name,
-                        "latest_trade_date": "-",
-                        "signal": None,
-                        "signal_text": "无操作",
-                        "note": "当前策略暂无可用于通知的行情数据",
-                    }
-                )
-                continue
-
-            eligible_snapshots = snapshots
-            if basis_trade_date is not None:
-                basis_date_text = basis_trade_date.isoformat()
-                eligible_snapshots = [
-                    snapshot
-                    for snapshot in snapshots
-                    if _date_text(snapshot.get("trade_date")) <= basis_date_text
-                ]
-            if not eligible_snapshots:
-                results.append(
-                    {
-                        "strategy_id": item.id,
-                        "strategy_name": item.name,
-                        "target_name": item.target_name,
-                        "latest_trade_date": "-",
-                        "signal": None,
-                        "signal_text": "无操作",
-                        "note": "在当前通知基准交易日前暂无可用行情数据",
-                    }
-                )
-                continue
-
-            latest_snapshot = eligible_snapshots[-1]
-            latest_trade_date = _date_text(latest_snapshot.get("trade_date"))
-            signal_map = self._build_signal_map(item, snapshots)
-            signal = signal_map.get(latest_trade_date)
-            signal_text_map = {
-                "blue": "蓝",
-                "red": "红",
-                "purple": "紫",
-            }
-            results.append(
-                {
-                    "strategy_id": item.id,
-                    "strategy_name": item.name,
-                    "target_name": item.target_name,
-                    "latest_trade_date": latest_trade_date,
-                    "signal": signal,
-                    "signal_text": signal_text_map.get(signal, "无操作"),
-                    "note": "出现操作信号" if signal else "当日无红蓝信号",
-                }
-            )
-
-        return results
-        """
+        basis_text = basis.isoformat()
+        hits = [event for event in events if event["signal_date"] == basis_text]
+        summary["latest_trade_date"] = basis_text
+        if not hits:
+            return {**summary, "signal_text": "无操作", "note": "基准日没有新的扫描命中"}
+        names = "、".join(sorted({event["target_name"] for event in hits})[:3])
+        return {
+            **summary,
+            "signal": "blue",
+            "signal_text": "蓝",
+            "note": f"当日新命中 {len(hits)} 条事件，包含 {names}",
+        }
 
     def _list_strategy_notification_summaries_fixed(
         self,
@@ -8151,42 +7954,7 @@ class QuantService:
                 )
                 continue
             if strategy_engine == "sequence" and sequence_mode == "market_scan":
-                scan_payload = {
-                    "strategy_type": item.strategy_type,
-                    "buy_sequence_groups": item.buy_sequence_groups or [],
-                    "scan_trade_config": item.scan_trade_config or {},
-                    "start_date": item.start_date,
-                }
-                scan_result = self.preview_market_scan(scan_payload, int(item.owner_user_id or 0))
-                basis_date_text = basis_trade_date.isoformat() if basis_trade_date else None
-                candidate_events = scan_result["matched_events"]
-                if basis_date_text:
-                    candidate_events = [
-                        event for event in candidate_events if str(event.get("signal_date")) <= basis_date_text
-                    ]
-                latest_trade_date = "-"
-                signal = None
-                note = "当日无操作"
-                if candidate_events:
-                    latest_trade_date = max(str(event["signal_date"]) for event in candidate_events)
-                    today_events = [event for event in candidate_events if str(event["signal_date"]) == latest_trade_date]
-                    if today_events:
-                        signal = "blue"
-                        sample_targets = "、".join(
-                            sorted({str(event["target_name"]) for event in today_events if event.get("target_name")})[:3]
-                        )
-                        note = f"当日新命中 {len(today_events)} 条事件{f'，包含 {sample_targets}' if sample_targets else ''}"
-                results.append(
-                    {
-                        "strategy_id": item.id,
-                        "strategy_name": item.name,
-                        "target_name": item.target_name,
-                        "latest_trade_date": latest_trade_date,
-                        "signal": signal,
-                        "signal_text": "蓝" if signal else "无操作",
-                        "note": note,
-                    }
-                )
+                results.append(self._scan_notification_summary(item, basis_trade_date))
                 continue
 
             if strategy_engine == "sequence":

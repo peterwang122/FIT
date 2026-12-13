@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { loadHistoryWindow } from '../utils/historyWindow'
 
 import {
   collectForexSymbol,
@@ -30,6 +31,26 @@ const INDEX_RECENT_MONTHS = 4
 const FOREX_RECENT_MONTHS = 3
 const EMOTION_RECENT_MONTHS = 6
 const NET_POSITION_SERIES_RECENT_MONTHS = 12
+
+type QuoteKind = 'index' | 'forex'
+
+// Keep controllers outside serializable Pinia state and independent per store.
+const quoteRequests = new WeakMap<object, Partial<Record<QuoteKind, AbortController>>>()
+
+function beginQuoteRequest(store: object, kind: QuoteKind) {
+  const requests = quoteRequests.get(store) ?? {}
+  requests[kind]?.abort()
+  const controller = new AbortController()
+  requests[kind] = controller
+  quoteRequests.set(store, requests)
+  return controller.signal
+}
+
+function fetchQuoteCandles(kind: QuoteKind, code: string, signal: AbortSignal, start: string, end?: string) {
+  return kind === 'index'
+    ? fetchIndexKline(code, start, end, 'cn', signal)
+    : fetchForexKline(code, start, end, signal)
+}
 
 type ChunkedHistoryState = {
   candles: KlineCandle[]
@@ -238,21 +259,11 @@ export const useStockStore = defineStore('stock', {
         this.forexCode = preferredOption.code
       }
     },
-    applyIndexHistoryState(indexCode: string, state: ChunkedHistoryState | null) {
-      this.indexCandles = state?.candles ?? []
-      this.indexHasMoreHistory = state?.hasMoreHistory ?? false
-      this.indexHistoryLoadingMore = Boolean(state?.pendingWindowKey)
-      if (state) {
-        this.indexHistoryByCode[indexCode] = state
-      }
-    },
-    applyForexHistoryState(forexCode: string, state: ChunkedHistoryState | null) {
-      this.forexCandles = state?.candles ?? []
-      this.forexHasMoreHistory = state?.hasMoreHistory ?? false
-      this.forexHistoryLoadingMore = Boolean(state?.pendingWindowKey)
-      if (state) {
-        this.forexHistoryByCode[forexCode] = state
-      }
+    showQuoteHistory(kind: QuoteKind, code: string, state: ChunkedHistoryState | null) {
+      if (this[`${kind}Code`] !== code) return
+      this[`${kind}Candles`] = state?.candles ?? []
+      this[`${kind}HasMoreHistory`] = state?.hasMoreHistory ?? false
+      this[`${kind}HistoryLoadingMore`] = Boolean(state?.pendingWindowKey)
     },
     applyNetPositionSeriesState(state: ChunkedNetPositionSeriesState | null) {
       this.netPositionSeries = state?.series ?? null
@@ -401,102 +412,70 @@ export const useStockStore = defineStore('stock', {
         })
       }
     },
-    async loadIndexKline() {
-      if (!this.indexCode) return
-      const cached = this.indexHistoryByCode[this.indexCode]
-      if (cached?.candles.length) {
-        this.applyIndexHistoryState(this.indexCode, cached)
-        return
-      }
-      this.indexLoading = true
+    loadIndexKline() {
+      return this.loadQuoteKline('index')
+    },
+    loadForexKline() {
+      return this.loadQuoteKline('forex')
+    },
+    loadMoreIndexHistory() {
+      return this.loadMoreQuoteHistory('index')
+    },
+    loadMoreForexHistory() {
+      return this.loadMoreQuoteHistory('forex')
+    },
+    async loadQuoteKline(kind: QuoteKind) {
+      const code = this[`${kind}Code`]
+      const signal = beginQuoteRequest(this, kind)
+      const cache = this[`${kind}HistoryByCode`]
+      const cached = cache[code]
       this.error = ''
+      this[`${kind}Loading`] = false
+      this.showQuoteHistory(kind, code, cached ?? null)
+      if (!code || cached?.candles.length) return
+
+      const isCurrent = () => !signal.aborted && this[`${kind}Code`] === code
+      this[`${kind}Loading`] = true
       try {
-        const candles = await fetchIndexKline(this.indexCode, monthsAgo(INDEX_RECENT_MONTHS))
-        this.applyIndexHistoryState(this.indexCode, buildChunkState(candles, candles.length > 0))
+        const months = kind === 'index' ? INDEX_RECENT_MONTHS : FOREX_RECENT_MONTHS
+        const candles = await fetchQuoteCandles(kind, code, signal, monthsAgo(months))
+        if (!isCurrent()) return
+        cache[code] = buildChunkState(candles)
+        this.showQuoteHistory(kind, code, cache[code])
       } catch (error) {
-        this.error = `加载指数 K 线失败：${String(error)}`
+        if (isCurrent()) this.error = `加载${kind === 'index' ? '指数' : '汇率'} K 线失败：${String(error)}`
       } finally {
-        this.indexLoading = false
+        if (isCurrent()) this[`${kind}Loading`] = false
       }
     },
-    async loadMoreIndexHistory() {
-      if (!this.indexCode) return
-      const currentState = this.indexHistoryByCode[this.indexCode]
-      if (!currentState?.earliestLoadedDate || !currentState.hasMoreHistory || currentState.pendingWindowKey) {
-        return
-      }
+    async loadMoreQuoteHistory(kind: QuoteKind) {
+      const code = this[`${kind}Code`]
+      const cache = this[`${kind}HistoryByCode`]
+      const current = cache[code]
+      if (!code || !current?.earliestLoadedDate || !current.hasMoreHistory || current.pendingWindowKey) return
 
-      const endDate = shiftDays(currentState.earliestLoadedDate, -1)
-      const startDate = shiftMonths(endDate, -INDEX_RECENT_MONTHS)
-      const windowKey = `${startDate}:${endDate}`
-      this.applyIndexHistoryState(this.indexCode, {
-        ...currentState,
-        pendingWindowKey: windowKey,
-      })
-
-      try {
-        const candles = await fetchIndexKline(this.indexCode, startDate, endDate)
-        const mergedCandles = mergeCandles(currentState.candles, candles)
-        const hasOlderCandles =
-          candles.length > 0 &&
-          Boolean(mergedCandles[0]?.trade_date) &&
-          mergedCandles[0].trade_date < currentState.earliestLoadedDate
-        this.applyIndexHistoryState(this.indexCode, buildChunkState(mergedCandles, hasOlderCandles))
-      } catch (error) {
-        this.error = `加载更早指数 K 线失败：${String(error)}`
-        this.applyIndexHistoryState(this.indexCode, {
-          ...currentState,
-          pendingWindowKey: null,
-        })
-      }
-    },
-    async loadForexKline() {
-      if (!this.forexCode) return
-      const cached = this.forexHistoryByCode[this.forexCode]
-      if (cached?.candles.length) {
-        this.applyForexHistoryState(this.forexCode, cached)
-        return
-      }
-      this.forexLoading = true
+      const signal = beginQuoteRequest(this, kind)
       this.error = ''
+      const earliest = current.earliestLoadedDate
+      const end = shiftDays(earliest, -1)
+      const start = shiftMonths(end, -(kind === 'index' ? INDEX_RECENT_MONTHS : FOREX_RECENT_MONTHS))
       try {
-        const candles = await fetchForexKline(this.forexCode, monthsAgo(FOREX_RECENT_MONTHS))
-        this.applyForexHistoryState(this.forexCode, buildChunkState(candles, candles.length > 0))
-      } catch (error) {
-        this.error = `加载汇率 K 线失败：${String(error)}`
-      } finally {
-        this.forexLoading = false
-      }
-    },
-    async loadMoreForexHistory() {
-      if (!this.forexCode) return
-      const currentState = this.forexHistoryByCode[this.forexCode]
-      if (!currentState?.earliestLoadedDate || !currentState.hasMoreHistory || currentState.pendingWindowKey) {
-        return
-      }
-
-      const endDate = shiftDays(currentState.earliestLoadedDate, -1)
-      const startDate = shiftMonths(endDate, -FOREX_RECENT_MONTHS)
-      const windowKey = `${startDate}:${endDate}`
-      this.applyForexHistoryState(this.forexCode, {
-        ...currentState,
-        pendingWindowKey: windowKey,
-      })
-
-      try {
-        const candles = await fetchForexKline(this.forexCode, startDate, endDate)
-        const mergedCandles = mergeCandles(currentState.candles, candles)
-        const hasOlderCandles =
-          candles.length > 0 &&
-          Boolean(mergedCandles[0]?.trade_date) &&
-          mergedCandles[0].trade_date < currentState.earliestLoadedDate
-        this.applyForexHistoryState(this.forexCode, buildChunkState(mergedCandles, hasOlderCandles))
-      } catch (error) {
-        this.error = `加载更早汇率 K 线失败：${String(error)}`
-        this.applyForexHistoryState(this.forexCode, {
-          ...currentState,
-          pendingWindowKey: null,
+        await loadHistoryWindow({
+          cache,
+          key: code,
+          windowKey: `${start}:${end}`,
+          signal,
+          apply: (state) => this.showQuoteHistory(kind, code, state),
+          fetch: async () => {
+            const candles = await fetchQuoteCandles(kind, code, signal, start, end)
+            const merged = mergeCandles(current.candles, candles)
+            return buildChunkState(merged, candles.length > 0 && merged[0]?.trade_date < earliest)
+          },
         })
+      } catch (error) {
+        if (!signal.aborted && this[`${kind}Code`] === code) {
+          this.error = `加载更早${kind === 'index' ? '指数' : '汇率'} K 线失败：${String(error)}`
+        }
       }
     },
     async collectCurrentForex() {

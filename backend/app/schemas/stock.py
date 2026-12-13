@@ -902,6 +902,7 @@ class QuantSequenceScanBacktestSummaryResponse(BaseModel):
 
 
 class QuantSequenceScanBacktestResponse(BaseModel):
+    engine_version: str
     scan_result_id: str
     strategy_type: str
     matched_events: list[QuantScanEventResponse] = Field(default_factory=list)

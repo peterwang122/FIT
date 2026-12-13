@@ -103,6 +103,23 @@ class MarketCalendarService:
         schedule = calendar.schedule(start_date=target_date.isoformat(), end_date=target_date.isoformat())
         return not schedule.empty
 
+    def cn_stock_session_dates(self, start_date: date, end_date: date) -> set[str]:
+        """批量校验估值日期。回测不能用周一至周五猜测实际交易日。"""
+        calendar = self._load_calendar(MARKET_CALENDAR_RULES["cn_stock"].calendar_name)
+        if calendar is None:
+            raise ValueError("XSHG 交易日历不可用，无法核对持仓估值。")
+        # XSHG 使用按年预录的休市日。超出覆盖范围时 schedule 仍可能返回普通工作日。
+        # 最后一条休市记录通常在国庆，整年的余下月份仍然有效。
+        covered_years = {holiday.year for holiday in calendar.adhoc_holidays}
+        for year in range(start_date.year, end_date.year + 1):
+            if year not in covered_years:
+                raise ValueError(f"XSHG 交易日历未覆盖 {year} 年，无法核对持仓估值。")
+        try:
+            schedule = calendar.schedule(start_date=start_date.isoformat(), end_date=end_date.isoformat())
+        except Exception as exc:
+            raise ValueError("XSHG 交易日历读取失败，无法核对持仓估值。") from exc
+        return {day.date().isoformat() for day in schedule.index}
+
     def next_trading_day(self, market_scope: str | None, target_date: date) -> date:
         current = target_date
         for _ in range(370):

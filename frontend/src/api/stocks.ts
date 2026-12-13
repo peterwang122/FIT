@@ -94,8 +94,9 @@ export async function fetchQuantTargets(
   return data.data
 }
 
-export async function fetchIndexOptions(market: QuantTargetMarket = 'cn') {
+export async function fetchIndexOptions(market: QuantTargetMarket = 'cn', signal?: AbortSignal) {
   const { data } = await http.get<ApiResponse<MarketOption[]>>('/stocks/indexes/options', {
+    signal,
     params: { market },
   })
   return data.data
@@ -123,6 +124,7 @@ export async function fetchIndexBreadth() {
 export async function fetchIndexDashboard(
   indexCode: string,
   options: {
+    signal?: AbortSignal
     mode?: 'recent' | 'full'
     startDate?: string
     endDate?: string
@@ -130,6 +132,7 @@ export async function fetchIndexDashboard(
   } = {},
 ) {
   const { data } = await http.get<ApiResponse<IndexDashboardResponse>>('/stocks/quant/index-dashboard', {
+    signal: options.signal,
     params: {
       index_code: indexCode,
       mode: options.mode ?? 'recent',
@@ -200,8 +203,10 @@ export async function fetchIndexKline(
   startDate?: string,
   endDate?: string,
   market: QuantTargetMarket = 'cn',
+  signal?: AbortSignal,
 ) {
   const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/indexes/${indexCode}/kline`, {
+    signal,
     params: {
       start_date: startDate,
       end_date: endDate,
@@ -216,8 +221,9 @@ export async function fetchForexOptions() {
   return data.data
 }
 
-export async function fetchForexKline(symbolCode: string, startDate?: string, endDate?: string) {
+export async function fetchForexKline(symbolCode: string, startDate?: string, endDate?: string, signal?: AbortSignal) {
   const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/forex/${symbolCode}/kline`, {
+    signal,
     params: {
       start_date: startDate,
       end_date: endDate,

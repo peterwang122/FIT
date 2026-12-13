@@ -14,10 +14,15 @@ import {
 } from '../api/tasks'
 import { fetchQuantStrategies, fetchSymbols } from '../api/stocks'
 import { useAuthStore } from '../stores/auth'
+import {
+  COLLECTION_GROUPS,
+  formatCollectionSchedule,
+  formatTaskScheduleScope,
+  getCollectionOption,
+} from '../utils/collectionOptions'
 import type { QuantStrategyConfig } from '../types/quant'
 import type { StockSymbol } from '../types/stock'
 import type {
-  CollectionCollectorKey,
   ScheduledTask,
   ScheduledTaskRun,
   ScheduledTaskType,
@@ -31,7 +36,7 @@ type TaskDraft = {
   market_scope: TaskMarketScope
   schedule_time: string
   enabled: boolean
-  collector_key: CollectionCollectorKey
+  collector_key: string
   target_type: 'stock' | 'index' | null
   target_code: string
   target_name: string
@@ -53,20 +58,6 @@ type SourceStrategyInfo = {
   username: string
 }
 
-type CollectionTargetOption = {
-  value: CollectionCollectorKey
-  label: string
-  group: string
-  marketScope: TaskMarketScope
-  targetType: 'stock' | 'index' | null
-  requiresTargetSelection: boolean
-  description: string
-  manualOnly?: boolean
-  calendarDaily?: boolean
-  fixedTargetCode?: string
-  fixedTargetName?: string
-}
-
 type ManualEmotionDraft = {
   emotion_date: string
   sz50_emotion: string
@@ -74,416 +65,6 @@ type ManualEmotionDraft = {
   zz500_emotion: string
   zz1000_emotion: string
 }
-
-const COLLECTION_TARGET_OPTIONS: CollectionTargetOption[] = [
-  {
-    value: 'stock_hfq_single',
-    label: 'A股股票单只 HFQ 采集',
-    group: '股票专项',
-    marketScope: 'cn_stock',
-    targetType: 'stock',
-    requiresTargetSelection: true,
-    description: '通过股票搜索选择单只 A 股，继续走现有后复权采集链路。',
-  },
-  {
-    value: 'stock_daily',
-    label: '股票日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行文档定义的股票日更整批采集，无需选择具体标的。',
-  },
-  {
-    value: 'stock_exchange_official_daily',
-    label: '沪深官网股票日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '从上交所、深交所官网接口采集独立股票日线与指标数据，不影响原股票日更。',
-  },
-  {
-    value: 'index_cn_daily',
-    label: 'A股指数日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行 A 股指数日更整批采集，无需选择具体指数。',
-  },
-  {
-    value: 'index_csi_dividend_daily',
-    label: '中证红利指数日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '中证官网仅承诺交易日每日发布；17:10 起在同一条记录内每 5 分钟检查，发布后写入。',
-  },
-  {
-    value: 'index_bj50_daily',
-    label: '北证50日更',
-    group: '鐙珛鏃ユ洿',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '单独执行北证50日更采集，避免与 A 股指数主链任务互相影响。',
-  },
-  {
-    value: 'cffex_daily',
-    label: '中金所会员持仓日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行中金所会员持仓日更整批采集。',
-  },
-  {
-    value: 'forex_daily',
-    label: '汇率日更',
-    group: '全球市场日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '09:10 从新浪日 K 更新 7 个货币对；只写入已结算交易日，缺任一货币对即不判成功。',
-  },
-  {
-    value: 'forex_intraday',
-    label: '汇率18时盘中更新',
-    group: '全球市场日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '18:00 写入新浪当天盘中 OHLC；次日09:10的已结算日更会按同一交易日覆盖更新。',
-  },
-  {
-    value: 'usd_index_daily',
-    label: '美元指数日更',
-    group: '全球市场日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '09:15 从新浪 DXY 日 K 更新美元指数；排除北京时间当天尚未结算的 K 线。',
-  },
-  {
-    value: 'usd_index_intraday',
-    label: '美元指数18时盘中更新',
-    group: '全球市场日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '18:00 写入新浪当天 DXY 盘中 OHLC；次日09:15的已结算日更会按同一交易日覆盖更新。',
-  },
-  {
-    value: 'futures_daily',
-    label: '中金所期货日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行中金所期货日更整批采集。',
-  },
-  {
-    value: 'etf_daily',
-    label: 'ETF 日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行 ETF 日更整批采集。',
-  },
-  {
-    value: 'option_daily',
-    label: '中金所期权日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行中金所期权日更整批采集。',
-  },
-  {
-    value: 'exchange_option_daily',
-    label: '沪深交易所期权行情日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '17:00采集上交所、深交所全部ETF指数期权合约与官方日K量额，供17:30看板计算。',
-  },
-  {
-    value: 'exchange_option_stats_daily',
-    label: '沪深交易所期权官方统计补齐',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '21:10补齐交易所晚间发布的产品成交与持仓统计，上交所5个、深交所4个产品齐全才成功。',
-  },
-  {
-    value: 'option_minute_daily',
-    label: '期权分钟行情采集',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '交易日09:25启动，盘中逐分钟采集中金所及沪深交易所期权，15:00后汇总并校验十个VIX来源。',
-  },
-  {
-    value: 'cn_risk_free_rate_daily',
-    label: '人民币无风险利率日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集中国货币网 SHIBOR 八期限曲线，目标日八个期限齐全才算成功。',
-  },
-  {
-    value: 'cn_bank_liquidity_daily',
-    label: '银行流动性日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '22:10采集中国货币网定盘与日终回购、中债1年期曲线和央行公开市场操作；单条记录内每3分钟检查到22:25。',
-  },
-  {
-    value: 'cn_macro_daily',
-    label: 'A股宏观指标日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集指数估值、10年国债收益率、三所A股市值，并检查居民存款与季度GDP更新，计算宏观指标。',
-  },
-  {
-    value: 'margin_trading_daily',
-    label: 'A股融资融券日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '下一交易日09:20开始检查上一交易日沪深北三所官方融资融券汇总，单条记录内轮询到09:35；三所齐全才成功。',
-  },
-  {
-    value: 'fund_purchase_limit_daily',
-    label: 'A股公募基金限购日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集境内权益类开放式公募基金申购状态，按基金产品去重统计大额限购家数；普通暂停申购保留原始记录但不计入指标。',
-  },
-  {
-    value: 'global_risk_daily',
-    label: '全球冲击因子日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '16:10更新KOSPI、SOX、IXN/ACWI、原油和COMEX铜，并回看最近10个交易日修复延迟发布数据。',
-  },
-  {
-    value: 'a_share_turnover_concentration_daily',
-    label: 'A股成交集中度日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '22:05采集公开前5%成交集中度，并用沪深北逐股成交额计算前1%集中度；单条记录内等待到22:25。',
-  },
-  {
-    value: 'quant_index_daily',
-    label: '量化指数看板日更',
-    group: 'A股日更主链',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行量化指数看板日更计算刷新。',
-  },
-  {
-    value: 'index_hk_daily',
-    label: '港股指数日更',
-    group: '鐙珛鏃ユ洿',
-    marketScope: 'hk_index',
-    targetType: 'index',
-    requiresTargetSelection: false,
-    description: '执行港股指数全市场日更采集，按港股交易日自动调度。',
-    fixedTargetCode: 'ALL_HK_INDEX',
-    fixedTargetName: '港股指数全市场',
-  },
-  {
-    value: 'index_us_daily',
-    label: '美股指数日更',
-    group: '鐙珛鏃ユ洿',
-    marketScope: 'us_index',
-    targetType: 'index',
-    requiresTargetSelection: false,
-    description: '执行美股指数全市场日更采集，按美股交易日自动调度。',
-    fixedTargetCode: 'ALL_US_INDEX',
-    fixedTargetName: '美股指数全市场',
-  },
-  {
-    value: 'hk_index_futures_daily',
-    label: '港股股指期货日更',
-    group: '独立日更',
-    marketScope: 'hk_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集港交所股指期货日市况报告。官网通常约22:30发布，任务22:45启动并在同一条记录内重试至23:30。',
-  },
-  {
-    value: 'us_index_futures_daily',
-    label: '美股股指期货日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股股指期货日更整批采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'us_index_futures_official_daily',
-    label: '美股股指期货官方合约日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行 CME 官方 ES / NQ 逐合约结算数据采集，按美股交易日自动调度；不替代现有新浪连续期货任务。',
-  },
-  {
-    value: 'index_qvix_daily',
-    label: 'QVIX 日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行 QVIX 日更整批采集，按 A 股交易日自动调度。',
-  },
-  {
-    value: 'index_news_sentiment_daily',
-    label: '新闻情绪日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行新闻情绪日更整批采集，按 A 股交易日自动调度。',
-  },
-  {
-    value: 'index_cn_market_fear_greed_daily',
-    label: 'A股大盘恐贪指数日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '21:50同步 MIUMIU 大盘总体恐贪指数的完整公开窗口，并自动回补网站修订或新增的历史记录。',
-  },
-  {
-    value: 'index_cn_baifenwei_fear_greed_daily',
-    label: '百分位A股恐贪指数日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '23:10同步百分位A股恐贪综合分与六个分项，并按公开权重重建和回补完整历史。',
-  },
-  {
-    value: 'excel_emotion_import',
-    label: '情绪指标 Excel 导入',
-    group: '手动任务',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    manualOnly: true,
-    description: '执行 python run.py emotion-excel import 情绪指标.xlsx，只能手动立即执行，不进入自动调度。',
-  },
-  {
-    value: 'douyin_coze_emotion_daily',
-    label: '抖音四大指数情绪日更',
-    group: '独立日更',
-    marketScope: 'cn_stock',
-    targetType: null,
-    requiresTargetSelection: false,
-    calendarDaily: true,
-    description: '每天19:00启动一次任务，任务内部每分钟检查指定抖音博主主页；发现当天新作品后通过 Coze 提取四大指数情绪并停止，21:00仍未更新则在同一条执行记录中标记未更新。',
-  },
-  {
-    value: 'index_us_vix_daily',
-    label: '美股 VIX 日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股 VIX 日更整批采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'index_us_fear_greed_daily',
-    label: '美股恐贪指数日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股恐贪指数日更整批采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'index_us_hedge_proxy_daily',
-    label: '美股对冲基金代理日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股对冲基金代理日更整批采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'index_us_put_call_ratio_daily',
-    label: '美股 Put/Call Ratio 日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股 Put/Call Ratio 日更整批采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'index_us_option_premium_daily',
-    label: '美股期权成交额 P/C 日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集 Optionomics 公共网页展示的 Call/Put 成交额，按0.1M美元精度保存。',
-  },
-  {
-    value: 'index_us_option_price_pc_daily',
-    label: '美股ETF期权价格 P/C 日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '采集 Nasdaq 公共网页的 SPY/QQQ 真实收盘成交，按当月、下月、季月1、季月2计算价格 P/C。',
-  },
-  {
-    value: 'index_us_treasury_yield_daily',
-    label: '美债收益率日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美债 3M / 2Y / 10Y 收益率与利差日更采集，按美股交易日自动调度。',
-  },
-  {
-    value: 'index_us_credit_spread_daily',
-    label: '美股高收益债利差日更',
-    group: '独立日更',
-    marketScope: 'us_index',
-    targetType: null,
-    requiresTargetSelection: false,
-    description: '执行美股高收益债 HY OAS 日更采集，按美股交易日自动调度。',
-  },
-]
-
-const COLLECTION_GROUPS = Array.from(new Set(COLLECTION_TARGET_OPTIONS.map((item) => item.group))).map((group) => ({
-  group,
-  options: COLLECTION_TARGET_OPTIONS.filter((item) => item.group === group),
-}))
 
 function createDefaultDraft(taskType: ScheduledTaskType): TaskDraft {
   return {
@@ -525,19 +106,8 @@ function currentShanghaiDate() {
   return `${values.year}-${values.month}-${values.day}`
 }
 
-function getCollectionOption(key: CollectionCollectorKey | null | undefined) {
-  return COLLECTION_TARGET_OPTIONS.find((item) => item.value === key) ?? COLLECTION_TARGET_OPTIONS[0]
-}
-
-function inferCollectorKey(task: ScheduledTask): CollectionCollectorKey {
-  if (task.collector_key) return task.collector_key
-  if (task.market_scope === 'hk_index') return 'index_hk_daily'
-  if (task.market_scope === 'us_index') return 'index_us_daily'
-  return 'stock_hfq_single'
-}
-
 function cloneTaskToDraft(task: ScheduledTask): TaskDraft {
-  const collectorKey = task.task_type === 'collection' ? inferCollectorKey(task) : 'stock_hfq_single'
+  const collectorKey = task.task_type === 'collection' ? task.collector_key ?? '' : 'stock_hfq_single'
   return {
     name: task.name,
     task_type: task.task_type,
@@ -551,19 +121,6 @@ function cloneTaskToDraft(task: ScheduledTask): TaskDraft {
     stock_code: task.stock_code ?? '',
     strategy_ids: [...task.strategy_ids],
   }
-}
-
-function formatMarketScope(scope: TaskMarketScope) {
-  if (scope === 'hk_index') return '港股交易日'
-  if (scope === 'us_index') return '美股交易日'
-  return 'A股交易日'
-}
-
-function formatTaskScheduleScope(task: ScheduledTask) {
-  if (task.task_type === 'collection' && getCollectionOption(task.collector_key).calendarDaily) {
-    return '自然日'
-  }
-  return formatMarketScope(task.market_scope)
 }
 
 let collectionSearchTimer: number | null = null
@@ -605,7 +162,7 @@ const isCurrentDouyinEmotionTask = computed(
   () =>
     !isCreating.value &&
     currentTask.value?.task_type === 'collection' &&
-    inferCollectorKey(currentTask.value) === 'douyin_coze_emotion_daily' &&
+    currentTask.value.collector_key === 'douyin_coze_emotion_daily' &&
     authStore.isRoot,
 )
 const canSaveManualEmotion = computed(() => {
@@ -625,10 +182,23 @@ const canSaveManualEmotion = computed(() => {
 const canCreateCollection = computed(() => authStore.isRoot)
 const canCreateNotification = computed(() => authStore.isAuthenticated && !authStore.isGuest)
 const targetEmail = computed(() => authStore.user?.email ?? null)
-const currentCollectionTargetOption = computed(() => getCollectionOption(draft.collector_key))
-const currentCollectionLabel = computed(() => currentCollectionTargetOption.value.label)
+const currentCollectionTargetOption = computed(() =>
+  draft.task_type === 'collection' ? getCollectionOption(draft.collector_key) : undefined,
+)
+const readOnlyCollection = computed(() => draft.task_type === 'collection' && !currentCollectionTargetOption.value)
+const deliveryAnomalyCount = computed(() =>
+  tasks.value.reduce((count, task) => count + (task.delivery_anomaly?.count ?? 0), 0),
+)
+
+function deliveryWarning(task: ScheduledTask) {
+  const anomaly = task.delivery_anomaly
+  if (!anomaly?.count) return ''
+  const created = anomaly.oldest_queued_at.slice(0, 19).replace('T', ' ')
+  return `疑似投递异常 ${anomaly.count} 条，最早 #${anomaly.oldest_run_id}（${created}）`
+}
+
 const isSingleStockCollection = computed(
-  () => draft.task_type === 'collection' && currentCollectionTargetOption.value.requiresTargetSelection,
+  () => draft.task_type === 'collection' && currentCollectionTargetOption.value?.requiresTargetSelection,
 )
 const selectedCollectionTargetLabel = computed(() => {
   if (!draft.target_code.trim()) return ''
@@ -639,13 +209,15 @@ const formTitle = computed(() => {
   if (isCreating.value) {
     return draft.task_type === 'collection' ? '新建采集任务' : '新建通知任务'
   }
+  if (readOnlyCollection.value) return currentTask.value?.name ?? '任务详情'
   return currentTask.value ? `编辑任务：${currentTask.value.name}` : '任务详情'
 })
 
 const canSave = computed(() => {
   if (!draft.name.trim() || !draft.schedule_time.trim()) return false
   if (draft.task_type === 'collection') {
-    return canCreateCollection.value && (!currentCollectionTargetOption.value.requiresTargetSelection || Boolean(draft.target_code.trim()))
+    const option = currentCollectionTargetOption.value
+    return canCreateCollection.value && !!option && (!option.requiresTargetSelection || Boolean(draft.target_code.trim()))
   }
   return canCreateNotification.value && Boolean(targetEmail.value) && draft.strategy_ids.length > 0
 })
@@ -669,8 +241,9 @@ function clearCollectionTarget() {
   resetCollectionPicker()
 }
 
-function applyCollectionOptionDefaults(collectorKey: CollectionCollectorKey) {
+function applyCollectionOptionDefaults(collectorKey: string) {
   const option = getCollectionOption(collectorKey)
+  if (!option) return
   draft.collector_key = option.value
   draft.market_scope = option.marketScope
   draft.target_type = option.targetType
@@ -698,19 +271,19 @@ function applyDraftTask(taskType: ScheduledTaskType) {
 }
 
 function toPayload(): TaskPayload {
-  const manualOnly = draft.task_type === 'collection' && currentCollectionTargetOption.value.manualOnly
+  const manualOnly = draft.task_type === 'collection' && currentCollectionTargetOption.value?.manualOnly
   return {
     name: draft.name.trim(),
     task_type: draft.task_type,
     market_scope: draft.market_scope,
     schedule_time: draft.schedule_time,
     enabled: manualOnly ? false : draft.enabled,
-    collector_key: draft.task_type === 'collection' ? draft.collector_key : null,
+    collector_key: currentCollectionTargetOption.value?.value ?? null,
     target_type: draft.task_type === 'collection' ? draft.target_type : null,
     target_code: draft.task_type === 'collection' ? draft.target_code.trim() || null : null,
     target_name: draft.task_type === 'collection' ? draft.target_name.trim() || null : null,
     stock_code:
-      draft.task_type === 'collection' && currentCollectionTargetOption.value.requiresTargetSelection
+      draft.task_type === 'collection' && currentCollectionTargetOption.value?.requiresTargetSelection
         ? draft.stock_code.trim() || null
         : null,
     strategy_ids: draft.task_type === 'notification' ? draft.strategy_ids : [],
@@ -729,7 +302,7 @@ async function syncCollectionPickerFromCode(stockCode: string, stockName?: strin
   try {
     const items = await fetchSymbols(20, normalizedCode)
     const exactMatch = items.find((item) => item.ts_code === normalizedCode)
-    if (exactMatch) {
+    if (exactMatch && !draft.target_name && draft.target_code === normalizedCode && isSingleStockCollection.value) {
       draft.target_name = exactMatch.stock_name
       selectedCollectionName.value = exactMatch.stock_name
     }
@@ -750,14 +323,19 @@ function resetForCreate(taskType: ScheduledTaskType, nextSourceStrategy: SourceS
   applyDraftTask(draft.task_type)
 }
 
+let runsRequest = 0
+
 async function loadRuns(taskId: number) {
+  const request = ++runsRequest
+  const isCurrent = () => request === runsRequest && selectedTaskId.value === taskId
   runsLoading.value = true
   try {
-    runs.value = await fetchTaskRuns(taskId)
+    const result = await fetchTaskRuns(taskId)
+    if (isCurrent()) runs.value = result
   } catch (loadError) {
-    error.value = extractErrorMessage(loadError, '执行记录加载失败')
+    if (isCurrent()) error.value = extractErrorMessage(loadError, '执行记录加载失败')
   } finally {
-    runsLoading.value = false
+    if (isCurrent()) runsLoading.value = false
   }
 }
 
@@ -767,10 +345,12 @@ async function selectTask(taskId: number) {
   isCreating.value = false
   selectedTaskId.value = taskId
   clearSourceStrategy()
+  // Hydrating a saved task must never trigger defaults intended for a new selection.
+  resetCollectionPicker()
   Object.assign(draft, cloneTaskToDraft(target))
-  applyDraftTask(draft.task_type)
-  if (draft.task_type === 'collection' && currentCollectionTargetOption.value.requiresTargetSelection) {
-    await syncCollectionPickerFromCode(draft.target_code || draft.stock_code, target.target_name || target.stock_name)
+  runs.value = []
+  if (isSingleStockCollection.value) {
+    void syncCollectionPickerFromCode(draft.target_code || draft.stock_code, target.target_name || target.stock_name)
   }
   message.value = ''
   error.value = ''
@@ -826,13 +406,16 @@ async function loadCollectionSuggestions(keyword: string) {
     collectionSuggestionLoading.value = false
     return
   }
+  const isCurrent = () => isSingleStockCollection.value && collectionKeyword.value.trim() === trimmed
+  if (!isCurrent()) return
   collectionSuggestionLoading.value = true
   try {
-    collectionSuggestions.value = await fetchSymbols(12, trimmed)
+    const items = await fetchSymbols(12, trimmed)
+    if (isCurrent()) collectionSuggestions.value = items
   } catch {
-    collectionSuggestions.value = []
+    if (isCurrent()) collectionSuggestions.value = []
   } finally {
-    collectionSuggestionLoading.value = false
+    if (isCurrent()) collectionSuggestionLoading.value = false
   }
 }
 
@@ -865,6 +448,7 @@ function pickCollectionSymbol(symbol: StockSymbol) {
   collectionKeyword.value = symbol.ts_code
   selectedCollectionName.value = symbol.stock_name
   collectionSuggestions.value = []
+  collectionSuggestionLoading.value = false
   showCollectionSuggestions.value = false
 }
 
@@ -893,8 +477,6 @@ async function applyRoutePrefill() {
     name: sourceStrategyName,
     username: sourceUsername,
   })
-  draft.collector_key = 'stock_hfq_single'
-  applyCollectionOptionDefaults(draft.collector_key)
   await syncCollectionPickerFromCode(stockCode, stockName)
 
   const nextQuery = { ...route.query }
@@ -931,7 +513,7 @@ async function saveTask() {
 }
 
 async function toggleCurrentTask() {
-  if (!currentTask.value) return
+  if (!currentTask.value || readOnlyCollection.value) return
   actionLoading.value = true
   error.value = ''
   message.value = ''
@@ -947,15 +529,16 @@ async function toggleCurrentTask() {
 }
 
 async function runCurrentTask() {
-  if (!currentTask.value) return
+  if (!currentTask.value || readOnlyCollection.value) return
   actionLoading.value = true
   error.value = ''
   message.value = ''
+  const task = currentTask.value
   try {
-    await runTaskNow(currentTask.value.id)
-    message.value = `任务已提交执行：${currentTask.value.name}`
-    await loadRuns(currentTask.value.id)
-    await loadTasks(currentTask.value.id)
+    await runTaskNow(task.id)
+    if (selectedTaskId.value !== task.id) return
+    message.value = `任务已提交执行：${task.name}`
+    await loadTasks(task.id)
   } catch (runError) {
     error.value = extractErrorMessage(runError, '任务立即执行失败')
   } finally {
@@ -976,9 +559,9 @@ async function submitManualEmotion() {
       zz500_emotion: Number(manualEmotionDraft.zz500_emotion),
       zz1000_emotion: Number(manualEmotionDraft.zz1000_emotion),
     })
+    if (selectedTaskId.value !== result.run.scheduled_task_id) return
     message.value = result.summary
-    await loadRuns(currentTask.value.id)
-    await loadTasks(currentTask.value.id)
+    await loadTasks(result.run.scheduled_task_id)
   } catch (submitError) {
     error.value = extractErrorMessage(submitError, '四项情绪指标手工录入失败')
   } finally {
@@ -987,7 +570,7 @@ async function submitManualEmotion() {
 }
 
 async function removeCurrentTask() {
-  if (!currentTask.value) return
+  if (!currentTask.value || readOnlyCollection.value) return
   actionLoading.value = true
   error.value = ''
   message.value = ''
@@ -1005,21 +588,6 @@ async function removeCurrentTask() {
     actionLoading.value = false
   }
 }
-
-watch(
-  () => draft.task_type,
-  (taskType) => {
-    applyDraftTask(taskType)
-  },
-)
-
-watch(
-  () => draft.collector_key,
-  (collectorKey, previousKey) => {
-    if (draft.task_type !== 'collection' || collectorKey === previousKey) return
-    applyCollectionOptionDefaults(collectorKey)
-  },
-)
 
 watch(
   () => [
@@ -1075,6 +643,9 @@ onUnmounted(() => {
       <p v-if="error" class="banner-error">{{ error }}</p>
       <p v-else-if="message" class="banner-success">{{ message }}</p>
 
+      <p v-if="deliveryAnomalyCount" class="banner-error" role="status">
+        共 {{ deliveryAnomalyCount }} 条记录疑似投递异常，请核对下方标记的任务及执行记录。
+      </p>
       <p v-if="loading" class="muted">任务列表加载中...</p>
       <div v-else-if="tasks.length" class="timeline quant-strategy-list task-list">
         <button
@@ -1096,6 +667,7 @@ onUnmounted(() => {
           </span>
           <span v-else>{{ item.strategy_names.length }} 条策略 / {{ item.target_email || '未设置邮箱' }}</span>
           <span>{{ item.manual_only ? '仅手动' : item.enabled ? '启用中' : '已停用' }} / {{ formatRunStatus(item.last_run_status) }}</span>
+          <span v-if="item.delivery_anomaly?.count" class="banner-error">{{ deliveryWarning(item) }}</span>
           <span v-if="item.last_run_status === 'partial'">{{ item.last_run_summary }}</span>
         </button>
       </div>
@@ -1109,12 +681,12 @@ onUnmounted(() => {
         <div class="progress-section-head">
           <div class="progress-section-copy">
             <h3>{{ formTitle }}</h3>
-            <p class="muted">
+            <p v-if="!readOnlyCollection" class="muted">
               <template v-if="draft.task_type === 'collection'">
                 {{
-                  currentCollectionTargetOption.manualOnly
+                  currentCollectionTargetOption?.manualOnly
                     ? '这条采集任务只支持手动“立即执行”，不会进入自动调度。'
-                    : '采集任务会在对应市场的自动调度时间运行；手动“立即执行”会直接触发，不受休市日跳过规则影响。'
+                    : '采集任务按下方调度规则自动运行。手动“立即执行”不受休市日跳过规则影响。'
                 }}
               </template>
               <template v-else>
@@ -1127,7 +699,16 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <div class="quant-strategy-form">
+        <p v-if="currentTask?.delivery_anomaly?.count" class="banner-error" role="status">
+          {{ deliveryWarning(currentTask) }}。记录创建已满 15 分钟，仍在排队，尚未绑定 Celery 任务 ID，也没有开始或结束时间。请先核实投递情况。
+        </p>
+        <div v-if="readOnlyCollection && currentTask" class="task-form-section">
+          <strong>{{ currentTask.collection_label || '采集任务' }}（{{ draft.collector_key || '未提供采集键' }}）</strong>
+          <p class="muted">{{ draft.collector_key === 'csi_tech_concentration_daily' ? '旧版兼容任务' : '当前版本无法识别这项采集' }}，仅供查看。</p>
+          <p>{{ formatTaskScheduleScope(currentTask) }} / {{ currentTask.schedule_time }}</p>
+          <p v-if="draft.target_code">{{ draft.target_code }} {{ draft.target_name }}</p>
+        </div>
+        <div v-else class="quant-strategy-form">
           <label class="quant-field">
             <span class="quant-field-label">任务名称</span>
             <input
@@ -1138,20 +719,20 @@ onUnmounted(() => {
           </label>
           <label class="quant-field">
             <span class="quant-field-label">任务类型</span>
-            <select v-model="draft.task_type" class="input" :disabled="!isCreating">
+            <select v-model="draft.task_type" class="input" :disabled="!isCreating" @change="applyDraftTask(draft.task_type)">
               <option v-if="canCreateCollection" value="collection">采集任务</option>
               <option v-if="canCreateNotification" value="notification">通知任务</option>
             </select>
           </label>
           <label class="quant-field">
             <span class="quant-field-label">执行时间</span>
-            <input v-model="draft.schedule_time" class="input" type="time" :disabled="currentCollectionTargetOption.manualOnly" />
+            <input v-model="draft.schedule_time" class="input" type="time" :disabled="currentCollectionTargetOption?.manualOnly" />
           </label>
           <label class="quant-field">
             <span class="quant-field-label">启用状态</span>
-            <select v-model="draft.enabled" class="input" :disabled="currentCollectionTargetOption.manualOnly">
+            <select v-model="draft.enabled" class="input" :disabled="currentCollectionTargetOption?.manualOnly">
               <option :value="true">启用</option>
-              <option :value="false">{{ currentCollectionTargetOption.manualOnly ? '仅手动' : '停用' }}</option>
+              <option :value="false">{{ currentCollectionTargetOption?.manualOnly ? '仅手动' : '停用' }}</option>
             </select>
           </label>
         </div>
@@ -1195,7 +776,7 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <div v-if="draft.task_type === 'collection'" class="task-form-section">
+        <div v-if="currentCollectionTargetOption" class="task-form-section">
           <div v-if="sourceStrategy" class="task-source-banner">
             <strong>来源策略</strong>
             <span>来自 {{ sourceStrategy.username }} / {{ sourceStrategy.name }}</span>
@@ -1203,7 +784,7 @@ onUnmounted(() => {
 
           <label class="quant-field">
             <span class="quant-field-label">采集对象</span>
-            <select v-model="draft.collector_key" class="input">
+            <select v-model="draft.collector_key" class="input" @change="applyCollectionOptionDefaults(draft.collector_key)">
               <optgroup v-for="group in COLLECTION_GROUPS" :key="group.group" :label="group.group">
                 <option v-for="option in group.options" :key="option.value" :value="option.value">
                   {{ option.label }}
@@ -1214,11 +795,7 @@ onUnmounted(() => {
 
           <p class="muted task-collection-hint">{{ currentCollectionTargetOption.description }}</p>
           <p class="muted">
-            自动调度口径：{{
-              currentCollectionTargetOption.calendarDaily
-                ? '自然日'
-                : formatMarketScope(currentCollectionTargetOption.marketScope)
-            }}
+            调度规则为{{ formatCollectionSchedule(draft.collector_key) }}
           </p>
 
           <template v-if="isSingleStockCollection">
@@ -1260,13 +837,13 @@ onUnmounted(() => {
           </template>
           <template v-else>
             <div class="task-stock-pill">
-              <strong>{{ currentCollectionLabel }}</strong>
+              <strong>{{ currentCollectionTargetOption.label }}</strong>
               <span>{{ currentCollectionTargetOption.fixedTargetName || '无需选择具体标的，按接口定义执行整批采集。' }}</span>
             </div>
           </template>
         </div>
 
-        <div v-else class="task-form-section">
+        <div v-else-if="draft.task_type === 'notification'" class="task-form-section">
           <div class="task-email-banner" :class="{ warn: !targetEmail }">
             <strong>当前通知邮箱：</strong>
             <span>{{ targetEmail || '未设置，请先到个人中心补充邮箱。' }}</span>
@@ -1284,7 +861,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="progress-hero-actions">
+        <div v-if="!readOnlyCollection" class="progress-hero-actions">
           <button class="btn primary" :disabled="saving || !canSave" @click="saveTask()">
             {{ saving ? '保存中...' : isCreating ? '创建任务' : '保存修改' }}
           </button>

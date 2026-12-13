@@ -717,6 +717,7 @@ export interface QuantSequenceScanBacktestSummary {
 }
 
 export interface QuantSequenceScanBacktestResponse {
+  engine_version?: string
   scan_result_id: string
   strategy_type: QuantStrategyType
   matched_events: QuantScanEvent[]

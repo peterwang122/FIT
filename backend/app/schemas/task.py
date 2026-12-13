@@ -57,6 +57,14 @@ class ScheduledTaskRunResponse(BaseModel):
     created_at: datetime | None = None
 
 
+class TaskDeliveryAnomaly(BaseModel):
+    """创建满 15 分钟仍无投递编号的待执行记录，仅供排查。"""
+
+    count: int = Field(ge=1)
+    oldest_run_id: int
+    oldest_queued_at: datetime
+
+
 class ScheduledTaskResponse(BaseModel):
     id: int
     owner_user_id: int
@@ -81,6 +89,7 @@ class ScheduledTaskResponse(BaseModel):
     last_run_status: str = ""
     last_run_summary: str = ""
     last_error_message: str = ""
+    delivery_anomaly: TaskDeliveryAnomaly | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 

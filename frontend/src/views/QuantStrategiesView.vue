@@ -54,10 +54,12 @@ const targetChartLoading = ref(false)
 const targetChartError = ref('')
 const targetChartFocusDate = ref<string | null>(null)
 let targetChartController: AbortController | null = null
+let scanController: AbortController | null = null
 const TARGET_CHART_CACHE_LIMIT = 12
 const targetChartCache = new Map<string, QuantStrategyTargetChartResponse>()
 
 const loading = ref(false)
+const saving = ref(false)
 const curveLoading = ref(false)
 const optionTradeLoading = ref(false)
 const optionTradeError = ref('')
@@ -322,6 +324,10 @@ function buildScanPreviewPayload(strategy: QuantStrategyConfig) {
 }
 
 function resetSequenceScanState() {
+  scanController?.abort()
+  scanController = null
+  scanPageLoading.value = false
+  curveLoading.value = false
   sequenceScanResultId.value = ''
   sequenceScanSelection.value = { use_all_events: true, excluded_event_ids: [] }
   sequenceScanPage.value = 1
@@ -345,6 +351,13 @@ function isCanceledRequest(cause: unknown) {
   const name = (cause as { name?: string; code?: string } | null)?.name
   const code = (cause as { name?: string; code?: string } | null)?.code
   return name === 'CanceledError' || name === 'AbortError' || code === 'ERR_CANCELED'
+}
+
+function backtestError(cause: unknown, fallback: string) {
+  const detail = (cause as { response?: { data?: { detail?: unknown } } } | null)?.response?.data?.detail
+  if (detail === 'scan result not found') return '扫描结果已过期，请重新扫描后再回测。'
+  if (typeof detail === 'string' && detail.trim()) return detail
+  return cause instanceof Error ? cause.message : fallback
 }
 
 function targetChartCacheKey(strategy: QuantStrategyConfig, event: QuantScanEvent | null) {
@@ -394,6 +407,7 @@ async function loadTargetChart(strategy: QuantStrategyConfig, event: QuantScanEv
   const controller = new AbortController()
   targetChartController = controller
   targetChartLoading.value = true
+  targetChart.value = null
   targetChartError.value = ''
   if (event) targetChartFocusDate.value = event.signal_date
 
@@ -409,7 +423,7 @@ async function loadTargetChart(strategy: QuantStrategyConfig, event: QuantScanEv
   } catch (cause) {
     if (!isCanceledRequest(cause) && targetChartController === controller) {
       targetChart.value = null
-      targetChartError.value = cause instanceof Error ? cause.message : '标的 K 线加载失败'
+      targetChartError.value = backtestError(cause, '标的 K 线加载失败')
     }
   } finally {
     if (targetChartController === controller) {
@@ -465,6 +479,8 @@ async function loadStrategies(preferredId?: number | null) {
 }
 
 async function loadEquityCurve(strategy: QuantStrategyConfig) {
+  const current = editingStrategy.value
+  if (current?.id !== strategy.id) return
   curveLoading.value = true
   error.value = ''
   optionTradeError.value = ''
@@ -474,24 +490,28 @@ async function loadEquityCurve(strategy: QuantStrategyConfig) {
     equityCurve.value = null
     optionTradeLoading.value = true
     try {
-      optionTradeResult.value = await fetchQuantStrategyOptionTrades(strategy.id)
+      const result = await fetchQuantStrategyOptionTrades(strategy.id)
+      if (current === editingStrategy.value) optionTradeResult.value = result
     } catch (loadError) {
-      optionTradeError.value = loadError instanceof Error ? loadError.message : '期权回测加载失败'
+      if (current === editingStrategy.value) optionTradeError.value = backtestError(loadError, '期权回测加载失败')
     } finally {
-      optionTradeLoading.value = false
-      curveLoading.value = false
+      if (current === editingStrategy.value) {
+        optionTradeLoading.value = false
+        curveLoading.value = false
+      }
     }
     return
   }
   try {
-    equityCurve.value = await fetchQuantStrategyEquityCurve(strategy.id)
+    const result = await fetchQuantStrategyEquityCurve(strategy.id)
+    if (current === editingStrategy.value) equityCurve.value = result
   } catch (loadError) {
-    error.value = loadError instanceof Error ? loadError.message : '收益曲线加载失败'
+    if (current !== editingStrategy.value) return
+    error.value = backtestError(loadError, '收益曲线加载失败')
     equityCurve.value = null
-    curveLoading.value = false
-    return
+  } finally {
+    if (current === editingStrategy.value) curveLoading.value = false
   }
-  curveLoading.value = false
 }
 
 async function loadSequenceScanBacktest(
@@ -500,13 +520,21 @@ async function loadSequenceScanBacktest(
   resetScanResult = false,
   loadingMode: 'curve' | 'page' = 'curve',
 ) {
-  const hasPreviousBacktest = Boolean(sequenceScanBacktest.value)
-  if (loadingMode === 'page' && hasPreviousBacktest) scanPageLoading.value = true
-  else curveLoading.value = true
+  if (strategy.id !== selectedStrategyId.value) return
+  scanController?.abort()
+  const controller = new AbortController()
+  scanController = controller
+  const { signal } = controller
+  scanPageLoading.value = loadingMode === 'page' && Boolean(sequenceScanBacktest.value)
+  curveLoading.value = !scanPageLoading.value
   error.value = ''
   try {
     if (resetScanResult || !sequenceScanResultId.value) {
-      const preview = await previewQuantSequenceScan(buildScanPreviewPayload(strategy))
+      // Rescanning corrected prices can return the same parameter-based ID.
+      clearStrategyTargetChartCache(strategy.id)
+      resetTargetChartState()
+      const preview = await previewQuantSequenceScan(buildScanPreviewPayload(strategy), { signal })
+      if (signal.aborted) return
       sequenceScanResultId.value = preview.scan_result_id
       sequenceScanPage.value = preview.page
       sequenceScanPageSize.value = preview.page_size
@@ -520,17 +548,23 @@ async function loadSequenceScanBacktest(
       selection: sequenceScanSelection.value,
       page,
       page_size: sequenceScanPageSize.value,
-    })
+    }, { signal })
+    if (signal.aborted) return
     sequenceScanBacktest.value = response
     sequenceScanPage.value = response.page
     sequenceScanPageSize.value = response.page_size
     syncScanTargetChart(strategy, response.matched_events)
   } catch (loadError) {
-    error.value = loadError instanceof Error ? loadError.message : '扫描回测加载失败'
-    if (!hasPreviousBacktest || resetScanResult) sequenceScanBacktest.value = null
+    if (signal.aborted) return
+    error.value = backtestError(loadError, '扫描回测加载失败')
+    // Never present an older selection's curve after a rejected valuation.
+    resetSequenceScanState()
   } finally {
-    if (loadingMode === 'page' && hasPreviousBacktest) scanPageLoading.value = false
-    else curveLoading.value = false
+    if (scanController === controller) {
+      scanController = null
+      scanPageLoading.value = false
+      curveLoading.value = false
+    }
   }
 }
 
@@ -557,20 +591,26 @@ function selectStrategy(strategyId: number) {
 }
 
 async function persistStrategy(showSavedMessage = true) {
-  if (!editingStrategy.value) return null
+  const current = editingStrategy.value
+  if (!current || saving.value) return null
+  saving.value = true
   error.value = ''
   if (showSavedMessage) saveMessage.value = ''
   try {
-    const updated = await updateQuantStrategy(editingStrategy.value.id, toPayload(editingStrategy.value))
+    const updated = await updateQuantStrategy(current.id, toPayload(current))
     clearStrategyTargetChartCache(updated.id)
-    await loadStrategies(updated.id)
+    strategies.value = strategies.value.map(item => item.id === updated.id ? updated : item)
+    if (current !== editingStrategy.value) return null
+    selectStrategy(updated.id)
     if (showSavedMessage) {
       saveMessage.value = `已更新策略：${updated.name}`
     }
     return updated
   } catch (saveError) {
-    error.value = saveError instanceof Error ? saveError.message : '策略保存失败'
+    if (current === editingStrategy.value) error.value = backtestError(saveError, '策略保存失败')
     return null
+  } finally {
+    saving.value = false
   }
 }
 
@@ -987,6 +1027,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  scanController?.abort()
   targetChartController?.abort()
   targetChartController = null
   if (recipientSearchTimer !== null) {
@@ -1161,11 +1202,11 @@ onUnmounted(() => {
         <div class="progress-hero-actions">
           <button v-if="!isRiskStrategy(editingStrategy)" class="btn" @click="loadStrategyToAnalysis">{{ analysisButtonLabel(editingStrategy) }}</button>
           <button v-if="isRoot && !isRiskStrategy(editingStrategy)" class="btn" @click="openSendDialog">发送给用户</button>
-          <button class="btn" @click="saveStrategy">保存策略</button>
-          <button v-if="!isRiskStrategy(editingStrategy)" class="btn primary" :disabled="curveLoading || optionTradeLoading" @click="confirmAndLoadCurve">
+          <button class="btn" :disabled="saving" @click="saveStrategy">保存策略</button>
+          <button v-if="!isRiskStrategy(editingStrategy)" class="btn primary" :disabled="saving || curveLoading || optionTradeLoading" @click="confirmAndLoadCurve">
             {{ editingStrategy.research_option_template ? '确定并加载期权回测' : '确定并加载收益曲线' }}
           </button>
-          <button class="btn" @click="removeStrategy">删除策略</button>
+          <button class="btn" :disabled="saving" @click="removeStrategy">删除策略</button>
         </div>
 
         <p v-if="saveMessage" class="muted">{{ saveMessage }}</p>
@@ -1353,6 +1394,7 @@ onUnmounted(() => {
           <div class="progress-section-head">
             <div class="progress-section-copy">
               <h3>扫描事件回测</h3>
+              <p v-if="sequenceScanBacktest.engine_version" class="muted">回测引擎 {{ sequenceScanBacktest.engine_version }}</p>
               <p class="muted">默认全选全部可回测事件。取消勾选后，会重新按当前事件集合生成组合收益曲线。</p>
             </div>
           </div>

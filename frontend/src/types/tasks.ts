@@ -1,56 +1,12 @@
 import type { QuantStrategyType } from './quant'
+import type { CollectionCollectorKey } from '../utils/collectionOptions'
+
+export type { CollectionCollectorKey }
 
 export type ScheduledTaskType = 'collection' | 'notification'
 export type ScheduledTaskRunStatus = 'queued' | 'running' | 'success' | 'partial' | 'failed' | 'skipped'
 export type ScheduledTaskTriggerType = 'schedule' | 'manual'
 export type TaskMarketScope = 'cn_stock' | 'hk_index' | 'us_index'
-export type CollectionCollectorKey =
-  | 'stock_hfq_single'
-  | 'stock_daily'
-  | 'stock_exchange_official_daily'
-  | 'index_cn_daily'
-  | 'index_csi_dividend_daily'
-  | 'index_bj50_daily'
-  | 'cffex_daily'
-  | 'forex_daily'
-  | 'forex_intraday'
-  | 'usd_index_daily'
-  | 'usd_index_intraday'
-  | 'futures_daily'
-  | 'etf_daily'
-  | 'option_daily'
-  | 'exchange_option_daily'
-  | 'exchange_option_stats_daily'
-  | 'option_minute_daily'
-  | 'cn_risk_free_rate_daily'
-  | 'cn_bank_liquidity_daily'
-  | 'cn_macro_daily'
-  | 'cn_macro_cycle_daily'
-  | 'market_regime_daily'
-  | 'margin_trading_daily'
-  | 'fund_purchase_limit_daily'
-  | 'quant_index_daily'
-  | 'global_risk_daily'
-  | 'a_share_turnover_concentration_daily'
-  | 'index_hk_daily'
-  | 'index_us_daily'
-  | 'hk_index_futures_daily'
-  | 'us_index_futures_daily'
-  | 'us_index_futures_official_daily'
-  | 'index_qvix_daily'
-  | 'index_news_sentiment_daily'
-  | 'index_cn_market_fear_greed_daily'
-  | 'index_cn_baifenwei_fear_greed_daily'
-  | 'excel_emotion_import'
-  | 'douyin_coze_emotion_daily'
-  | 'index_us_vix_daily'
-  | 'index_us_fear_greed_daily'
-  | 'index_us_hedge_proxy_daily'
-  | 'index_us_put_call_ratio_daily'
-  | 'index_us_option_premium_daily'
-  | 'index_us_option_price_pc_daily'
-  | 'index_us_treasury_yield_daily'
-  | 'index_us_credit_spread_daily'
 export type RootVisibleStrategyTypeFilter = QuantStrategyType | 'all'
 
 export interface ScheduledTask {
@@ -58,7 +14,8 @@ export interface ScheduledTask {
   owner_user_id: number
   task_type: ScheduledTaskType
   market_scope: TaskMarketScope
-  collector_key: CollectionCollectorKey | null
+  // Older or newer servers may return keys that this client cannot edit.
+  collector_key: string | null
   collection_label: string | null
   manual_only: boolean
   name: string
@@ -77,6 +34,11 @@ export interface ScheduledTask {
   last_run_status: string
   last_run_summary: string
   last_error_message: string
+  delivery_anomaly?: {
+    count: number
+    oldest_run_id: number
+    oldest_queued_at: string
+  } | null
   created_at: string | null
   updated_at: string | null
 }

@@ -3,6 +3,7 @@ from datetime import date, datetime
 import httpx
 from celery.result import AsyncResult
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.deps.auth import get_current_user, require_non_guest_user
@@ -153,6 +154,8 @@ def get_index_dashboard(
         detail = str(exc)
         status_code = 400 if "mode" in detail else 404
         raise HTTPException(status_code=status_code, detail=detail) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="指数看板暂时无法读取，请稍后重试") from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return ApiResponse(data=IndexDashboardResponse.model_validate(item))
@@ -335,6 +338,8 @@ def get_quant_strategy_equity_curve(
     service = QuantService(db)
     try:
         item = service.calculate_equity_curve(strategy_id, current_user.id)
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise HTTPException(status_code=503, detail="回测数据暂时无法读取，请稍后重试") from exc
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if detail == "strategy not found" else 400
@@ -361,6 +366,8 @@ def get_quant_strategy_target_chart(
             scan_result_id=scan_result_id,
             target_code=target_code,
         )
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise HTTPException(status_code=503, detail="标的行情暂时无法读取，请稍后重试") from exc
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if detail in {"strategy not found", "scan result not found", "scan target not found"} else 400
@@ -380,6 +387,8 @@ def get_quant_strategy_option_trades(
     service = QuantService(db)
     try:
         item = service.calculate_research_option_trades(strategy_id, current_user.id)
+    except (RuntimeError, SQLAlchemyError) as exc:
+        raise HTTPException(status_code=503, detail="回测数据暂时无法读取，请稍后重试") from exc
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if detail in {"strategy not found", "option trade template not configured"} else 400
@@ -443,7 +452,8 @@ def backtest_quant_sequence_scan(
 ):
     service = QuantService(db)
     try:
-        item = service.backtest_market_scan(payload.model_dump(), current_user.id)
+        # Omitted trade settings must inherit the preview, not the schema defaults.
+        item = service.backtest_market_scan(payload.model_dump(exclude_unset=True), current_user.id)
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if detail == "scan result not found" else 400

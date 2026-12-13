@@ -541,8 +541,8 @@ function buildEmotionValueByDate(symbolName: string, emotionPoints: IndexEmotion
   const grouped = new Map<string, { sum: number; count: number }>()
 
   for (const point of emotionPoints) {
-    const value = Number(point.emotion_value)
-    if (!Number.isFinite(value)) {
+    const value = point.emotion_value
+    if (!isFiniteNumber(value)) {
       continue
     }
 
@@ -560,7 +560,7 @@ function buildEmotionValueByDate(symbolName: string, emotionPoints: IndexEmotion
     grouped.set(point.emotion_date, current)
   }
 
-  return new Map([...grouped.entries()].map(([date, info]) => [date, info.count ? info.sum / info.count : 50]))
+  return new Map([...grouped.entries()].map(([date, info]) => [date, info.sum / info.count]))
 }
 
 export function calculateQuantEmotionSeries(
@@ -575,7 +575,7 @@ export function calculateQuantEmotionSeries(
     key: 'emotion',
     label: usesSharedAuxiliarySeries(symbolName) ? '四大指数平均情绪' : `${symbolName}情绪`,
     color: '#0f4c75',
-    data: sortedCandles.map((item) => createLinePoint(item.trade_date, emotionValueByDate.get(item.trade_date) ?? 50)),
+    data: sortedCandles.map((item) => createLinePoint(item.trade_date, emotionValueByDate.get(item.trade_date) ?? null)),
   }
 }
 
@@ -1566,7 +1566,7 @@ export function buildIndexQuantFilterDataset(
   const cnMarketFearGreedByDate = new Map(
     cnMarketFearGreedPoints.map((item) => [
       item.trade_date,
-      Number.isFinite(Number(item.fear_greed_value)) ? Number(item.fear_greed_value) : null,
+      isFiniteNumber(item.fear_greed_value) ? item.fear_greed_value : null,
     ]),
   )
   const cnBaifenweiFearGreedByDate = new Map(
