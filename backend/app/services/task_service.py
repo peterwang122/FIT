@@ -1047,7 +1047,11 @@ class TaskService:
         task_name: str | None = None,
     ) -> str:
         normalized_key = str(collector_key or "").strip().lower()
-        if normalized_key in COLLECTION_TASK_DEFINITIONS:
+        if normalized_key:
+            # A key written by a newer version must never be inferred from a
+            # stock code or a task name. Inference is only for keyless records.
+            if normalized_key not in COLLECTION_TASK_DEFINITIONS:
+                raise ValueError("unsupported collection collector_key")
             return normalized_key
 
         normalized_scope = self._normalize_market_scope(market_scope)
@@ -1189,13 +1193,13 @@ class TaskService:
         definition = COLLECTION_TASK_DEFINITIONS.get(str(collector_key).strip().lower())
         return bool(definition and definition.get("validate_current_local_date"))
 
-    def _is_manual_only_task(self, task: ScheduledTask) -> bool:
+    def _task_collector_key(self, task: ScheduledTask) -> str | None:
+        """Return a supported key for policy checks, leaving stored data intact."""
         if task.task_type != "collection":
-            return False
+            return None
         config = task.config_json or {}
-        data_written = False
         try:
-            collector_key = self._normalize_collector_key(
+            return self._normalize_collector_key(
                 config.get("collector_key"),
                 task.market_scope,
                 config.get("target_type"),
@@ -1204,42 +1208,17 @@ class TaskService:
                 task.name,
             )
         except ValueError:
-            return False
-        return self._is_manual_only_collection(collector_key)
+            return None
+
+    def _require_supported_collector(self, task: ScheduledTask) -> None:
+        if task.task_type == "collection" and self._task_collector_key(task) is None:
+            raise ValueError("unsupported collection collector_key")
 
     def _is_calendar_daily_task(self, task: ScheduledTask) -> bool:
-        if task.task_type != "collection":
-            return False
-        config = task.config_json or {}
-        try:
-            collector_key = self._normalize_collector_key(
-                config.get("collector_key"),
-                task.market_scope,
-                config.get("target_type"),
-                config.get("target_code") or config.get("stock_code"),
-                config.get("target_name"),
-                task.name,
-            )
-        except ValueError:
-            return False
-        return self._is_calendar_daily_collection(collector_key)
+        return self._is_calendar_daily_collection(self._task_collector_key(task))
 
     def _is_weekday_daily_task(self, task: ScheduledTask) -> bool:
-        if task.task_type != "collection":
-            return False
-        config = task.config_json or {}
-        try:
-            collector_key = self._normalize_collector_key(
-                config.get("collector_key"),
-                task.market_scope,
-                config.get("target_type"),
-                config.get("target_code") or config.get("stock_code"),
-                config.get("target_name"),
-                task.name,
-            )
-        except ValueError:
-            return False
-        return self._is_weekday_daily_collection(collector_key)
+        return self._is_weekday_daily_collection(self._task_collector_key(task))
 
     def _polling_window_for_task(
         self,
@@ -1247,20 +1226,7 @@ class TaskService:
         *,
         include_internal: bool = False,
     ) -> tuple[time, time, int] | None:
-        if task.task_type != "collection":
-            return None
-        config = task.config_json or {}
-        try:
-            collector_key = self._normalize_collector_key(
-                config.get("collector_key"),
-                task.market_scope,
-                config.get("target_type"),
-                config.get("target_code") or config.get("stock_code"),
-                config.get("target_name"),
-                task.name,
-            )
-        except ValueError:
-            return None
+        collector_key = self._task_collector_key(task)
         definition = COLLECTION_TASK_DEFINITIONS.get(collector_key) or {}
         if definition.get("poll_inside_run") and not include_internal:
             return None
@@ -1280,20 +1246,7 @@ class TaskService:
         return start_time, end_time, interval_minutes
 
     def _uses_internal_polling(self, task: ScheduledTask) -> bool:
-        if task.task_type != "collection":
-            return False
-        config = task.config_json or {}
-        try:
-            collector_key = self._normalize_collector_key(
-                config.get("collector_key"),
-                task.market_scope,
-                config.get("target_type"),
-                config.get("target_code") or config.get("stock_code"),
-                config.get("target_name"),
-                task.name,
-            )
-        except ValueError:
-            return False
+        collector_key = self._task_collector_key(task)
         definition = COLLECTION_TASK_DEFINITIONS.get(collector_key) or {}
         return bool(definition.get("poll_inside_run"))
 
@@ -1363,10 +1316,16 @@ class TaskService:
         hour, minute = self._parse_schedule_parts(schedule_time)
         return datetime.combine(now.date(), time(hour=hour, minute=minute))
 
-    def _due_scheduled_for(self, task: ScheduledTask, now: datetime) -> datetime | None:
-        if self._is_manual_only_task(task):
-            return None
+    def _can_schedule_task(self, task: ScheduledTask) -> bool:
         if not task.enabled:
+            return False
+        if task.task_type != "collection":
+            return True
+        key = self._task_collector_key(task)
+        return key is not None and not self._is_manual_only_collection(key)
+
+    def _due_scheduled_for(self, task: ScheduledTask, now: datetime) -> datetime | None:
+        if not self._can_schedule_task(task):
             return None
         if self._is_weekday_daily_task(task) and now.weekday() >= 5:
             return None
@@ -1511,9 +1470,7 @@ class TaskService:
         return run_at.date()
 
     def _compute_next_run_at(self, item: ScheduledTask) -> datetime | None:
-        if self._is_manual_only_task(item):
-            return None
-        if not item.enabled:
+        if not self._can_schedule_task(item):
             return None
         if self._uses_internal_polling(item):
             internal_window = self._polling_window_for_task(item, include_internal=True)
@@ -1567,19 +1524,15 @@ class TaskService:
             return normalized
 
         config = item.config_json or {}
-        collector_key = None
+        collector_key = self._task_collector_key(item)
+        unsupported = item.task_type == "collection" and collector_key is None
         collection_label = None
-        if item.task_type == "collection":
-            collector_key = self._normalize_collector_key(
-                config.get("collector_key"),
-                item.market_scope,
-                config.get("target_type"),
-                config.get("target_code") or config.get("stock_code"),
-                config.get("target_name"),
-                item.name,
-            )
+        if unsupported:
+            collector_key = str(config.get("collector_key") or "").strip() or None
+            collection_label = "未识别的采集任务"
+        elif collector_key:
             collection_label = str(self._get_collection_definition(collector_key).get("label") or "").strip() or None
-        manual_only = self._is_manual_only_collection(collector_key)
+        manual_only = bool(config.get("manual_only")) if unsupported else self._is_manual_only_collection(collector_key)
         target_type = optional_config_text(config.get("target_type"))
         target_code = optional_config_text(config.get("target_code"))
         target_name = optional_config_text(config.get("target_name"))
@@ -1590,7 +1543,9 @@ class TaskService:
             target_type = "stock"
         if target_type == "stock" and target_code and not stock_code:
             stock_code = target_code
-        resolved_target_name = target_name or self._resolve_collection_target_name(target_type, target_code, item.market_scope)
+        resolved_target_name = target_name
+        if not resolved_target_name and not unsupported:
+            resolved_target_name = self._resolve_collection_target_name(target_type, target_code, item.market_scope)
         strategy_ids = [
             int(raw_id)
             for raw_id in config.get("strategy_ids", [])
@@ -1933,6 +1888,7 @@ class TaskService:
 
     def update_task(self, task_id: int, payload: dict, current_user: User) -> dict:
         item = self._get_owned_task(task_id, current_user.id)
+        self._require_supported_collector(item)
         previous_task_type = item.task_type
         previous_market_scope = item.market_scope
         previous_stock_code = str((item.config_json or {}).get("stock_code", "")).strip()
@@ -1997,7 +1953,8 @@ class TaskService:
 
     def toggle_task(self, task_id: int, enabled: bool, current_user: User) -> dict:
         item = self._get_owned_task(task_id, current_user.id)
-        if self._is_manual_only_task(item):
+        self._require_supported_collector(item)
+        if self._is_manual_only_collection(self._task_collector_key(item)):
             item.enabled = False
             self.db.add(item)
             self.db.commit()
@@ -2068,6 +2025,7 @@ class TaskService:
 
     def create_manual_run(self, task_id: int, owner_user_id: int) -> dict:
         task = self._get_owned_task(task_id, owner_user_id)
+        self._require_supported_collector(task)
         run = self._create_run(task, trigger_type="manual", scheduled_for=self._now())
         return self._serialize_run(run)
 

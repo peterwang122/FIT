@@ -208,6 +208,12 @@ function updateOverlayLines() {
   }
 }
 
+// A failed request leaves the earliest date unchanged. Re-arm only on a new
+// user gesture so range changes during redraw cannot start a retry loop.
+function beginHistoryGesture() {
+  if (!props.loadingMoreHistory && props.hasMoreHistory) lastRequestedHistoryBoundary = null
+}
+
 function maybeRequestMoreHistory(range: LogicalRange | null) {
   if (!range || !props.hasMoreHistory || props.loadingMoreHistory || !klineData.value.length) {
     return
@@ -405,7 +411,13 @@ onBeforeUnmount(() => {
     <p v-if="candles.length === 0" class="muted">当前没有查到 K 线数据，请检查代码和数据表内容。</p>
     <p v-if="renderError" class="error">{{ renderError }}</p>
     <p v-else-if="loadingMoreHistory" class="muted">正在加载更早历史数据...</p>
-    <div ref="containerRef" class="kline-container" :style="containerStyle">
+    <div
+      ref="containerRef"
+      class="kline-container"
+      :style="containerStyle"
+      @pointerdown.capture="beginHistoryGesture"
+      @wheel.capture.passive="beginHistoryGesture"
+    >
       <div ref="tooltipRef" class="kline-tooltip"></div>
     </div>
   </div>

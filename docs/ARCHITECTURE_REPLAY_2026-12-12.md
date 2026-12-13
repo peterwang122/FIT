@@ -2,7 +2,7 @@
 
 [返回升级方案](./ARCHITECTURE_REVIEW_2026-12-12.md) · 基线 `1240b88` · 2026-12-12
 
-以下为当前版本的**问题样本**。修复后应该根据右栏验收，不能把现有错误结果固化为预期。脚本只依赖 FIT 环境和仓库中现有的测试辅助代码。
+以下为基线版本的**问题样本**。修复后根据右栏验收，不能把原有错误结果固化为预期。脚本只依赖 FIT 环境和仓库中现有的测试辅助代码。2026-12-14 增加了缺价拒绝分支和通知的假行情，使同一脚本也能在新版本执行到底。两版输出见[前两阶段验收记录](./PHASES_1_2_2026-12-14.md)。
 
 ## 1. 结果如何解读
 
@@ -107,7 +107,10 @@ def run_case(offset, capital, signals, missing=None):
 
 run_case(1, 10000, {"A": 0})
 run_case(2, 10000, {"A": 0, "B": 1})
-run_case(3, 20000, {"A": 0, "B": 0}, missing=("A", 2))
+try:
+    run_case(3, 20000, {"A": 0, "B": 0}, missing=("A", 2))
+except ValueError as error:
+    print("case 3", error)
 
 # 同一份已保存的扫描策略传给通知摘要与通用构造器，只构造摘要，不发邮件
 db = MagicMock()
@@ -116,8 +119,12 @@ item = SimpleNamespace(id=1, name="sample", owner_user_id=1, start_date=None,
     **_scan_payload())
 db.query.return_value.filter.return_value.all.return_value = [item]
 svc = quant.QuantService(db)
+svc.stock_service.list_stock_scan_universe = lambda **kw: {
+    "A": {"target_name": "A", "board": "沪市主板",
+          "candles": [_candle("2026-01-04", 10, 10, pct_chg=2)]}}
 try:
-    svc.list_strategy_notification_summaries([1], 1, date(2026, 1, 4))
+    summary, = svc.list_strategy_notification_summaries([1], 1, date(2026, 1, 4))
+    print("notification", summary["signal_text"], summary["note"])
 except ValueError as error:
     print("notification", error)
 print("shared builder", svc._normalize_scan_payload(
@@ -158,7 +165,7 @@ with patch.object(tasks, "run_daily_collection_request", return_value=upstream):
 PY
 ```
 
-本次运行输出如下。每条 case 的数字依次为卖出偏移天数、已成交事件数、每日净值数组、最大回撤百分数、期末持仓市值。
+以下保留 `1240b88` 的基线输出。每条 case 的数字依次为卖出偏移天数、已成交事件数、每日净值数组、最大回撤百分数、期末持仓市值。通知样本中的 1 月 4 日为合成数据日期，只检验参数和基准日选择。
 
 ```text
 redispatch [] queued None

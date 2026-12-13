@@ -650,6 +650,7 @@ export interface QuantPositionOptimizationResult {
 
 export interface QuantEquityCurveResponse {
   strategy: QuantStrategyConfig
+  engine_version?: string | null
   cumulative_return_pct: number
   annualized_return_pct: number
   max_drawdown_pct: number

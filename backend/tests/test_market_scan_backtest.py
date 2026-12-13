@@ -1,14 +1,18 @@
 """离线回放扫描预览与回测。真实请求模型和服务，内存快照与合成日线。"""
 
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api import routes_stock as routes
+from app.schemas.stock import QuantStrategySavePayload
 from app.services import quant_service as quant
 from app.services.market_calendar_service import MarketCalendarService
 
@@ -70,7 +74,52 @@ def scan(monkeypatch):
         assert response.status_code == status, response.text
         return response.json()["data" if status == 200 else "detail"]
 
-    return SimpleNamespace(rows=rows, preview=preview, backtest=backtest, user=user)
+    return SimpleNamespace(rows=rows, preview=preview, backtest=backtest, user=user, client=client)
+
+
+@pytest.mark.parametrize("failure", [SQLAlchemyError, RedisError])
+@pytest.mark.parametrize("method,path,body", [
+    ("preview_market_scan", "/sequence/scan-preview", {
+        "strategy_type": "stock", "scan_start_date": DAYS[0], "scan_end_date": DAYS[-1],
+    }),
+    ("backtest_market_scan", "/sequence/scan-backtest", {"scan_result_id": "test"}),
+    ("get_market_scan_events", "/sequence/scan-results/test/events", None),
+    ("get_market_scan_target_hits", "/sequence/scan-results/test/targets/A", None),
+    ("get_strategy_target_chart", "/strategies/1/target-chart?scan_result_id=test&target_code=A", None),
+    ("calculate_equity_curve", "/strategies/1/equity-curve", None),
+])
+def test_scan_dependency_failures_are_sanitized(scan, monkeypatch, failure, method, path, body):
+    monkeypatch.setattr(quant.QuantService, method, Mock(side_effect=failure("private-diagnostics")))
+    response = scan.client.request("POST" if body else "GET", "/quant" + path, json=body)
+    assert response.status_code == 503
+    assert "稍后重试" in response.json()["detail"]
+    assert "private-diagnostics" not in response.text
+
+
+def test_saved_scan_equity_curve_uses_same_version_and_points_as_direct_backtest(scan, monkeypatch):
+    # 日线查询可返回 date 和 Decimal，预览快照经 JSON 转换后重新装载。
+    for row in scan.rows["A"]:
+        row["trade_date"] = date.fromisoformat(row["trade_date"])
+        for field in ("open", "close", "high", "low", "pct_chg"):
+            row[field] = Decimal(row[field])
+    strategy = QuantStrategySavePayload(
+        name="扫描测试", strategy_engine="sequence", sequence_mode="market_scan",
+        strategy_type="stock", target_code="", target_name="全市场", indicator_params={},
+        scan_start_date=DAYS[0], scan_end_date=DAYS[-1],
+        buy_sequence_groups=[{"conditions": [{
+            "series_key": "target-up-pct", "operator": "gt", "threshold": 1, "consecutive_days": 1,
+        }]}],
+        scan_trade_config={"initial_capital": 10_000, "sell_price_basis": "close"},
+    )
+    saved = SimpleNamespace(id=1, created_at=None, updated_at=None, **strategy.model_dump())
+    monkeypatch.setattr(quant.QuantService, "_get_owned_strategy", lambda *args: saved)
+    response = scan.client.get("/quant/strategies/1/equity-curve")
+    assert response.status_code == 200, response.text
+    curve = response.json()["data"]
+    direct = scan.backtest(scan.preview())
+    assert curve["engine_version"] == direct["engine_version"] == "market-scan-v2"
+    assert curve["points"] == direct["points"]
+    assert [point["trade_date"] for point in curve["points"]] == DAYS[1:3]
 
 
 @pytest.mark.parametrize("strategy_type", ["stock", "etf"])
@@ -136,6 +185,15 @@ def test_missing_or_nonpositive_execution_and_valuation_quotes(scan, day, basis)
     assert DAYS[day] in detail and "A" in detail
 
 
+@pytest.mark.parametrize("day,basis,value", [(1, "open", None), (2, "close", float("nan"))])
+def test_preview_does_not_offer_trades_with_invalid_execution_prices(scan, day, basis, value):
+    scan.rows["A"][day][basis] = value
+    preview = scan.preview()
+    event, = preview["matched_events"]
+    assert not event["tradable"] and event["disabled_reason"] == "买卖价格不可用"
+    assert preview["tradable_event_count"] == 0
+
+
 def test_missing_all_quotes_stops_selected_trade_but_not_excluded_trade(scan):
     preview = scan.preview()
     scan.rows.clear()
@@ -145,12 +203,26 @@ def test_missing_all_quotes_stops_selected_trade_but_not_excluded_trade(scan):
     assert result["points"] == []
 
 
-def test_price_revision_expires_stale_snapshot_so_rescanning_picks_up_change(scan):
+def test_price_revision_expires_stale_snapshot_so_rescanning_picks_up_change(scan, monkeypatch):
     preview = scan.preview()
+    result_id = preview["scan_result_id"]
+    snapshot = quant.QuantService(None)._load_scan_result(result_id, 1)
+    strategy = SimpleNamespace(
+        strategy_engine="sequence", sequence_mode="market_scan", target_code="",
+        updated_at=DAYS[0], **snapshot["normalized_payload"],
+    )
+    monkeypatch.setattr(quant.QuantService, "_get_owned_strategy", lambda *args: strategy)
+    monkeypatch.setattr(quant.StockService, "list_daily_kline", lambda self, code: scan.rows[code])
+    chart = f"/quant/strategies/1/target-chart?scan_result_id={result_id}&target_code=A"
+    assert scan.client.get(chart).json()["data"]["candles"][2]["close"] == 10
     scan.rows["A"][2].update(close=11, high=11)
     assert "重新扫描" in scan.backtest(preview, status=400)
     scan.backtest(preview, status=404)
-    assert scan.backtest(scan.preview())["matched_events"][0]["actual_sell_amount"] == 11_000
+    assert scan.client.get(chart).status_code == 404
+    refreshed = scan.preview()
+    assert refreshed["scan_result_id"] == result_id
+    assert scan.backtest(refreshed)["matched_events"][0]["actual_sell_amount"] == 11_000
+    assert scan.client.get(chart).json()["data"]["candles"][2]["close"] == 11
 
 
 @pytest.mark.parametrize("changes", [

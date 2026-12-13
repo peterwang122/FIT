@@ -113,9 +113,7 @@ const scanCandles = ref<KlineCandle[]>([])
 const scanHitDates = ref<string[]>([])
 const scanSellTriggerDates = ref<string[]>([])
 const suppressTargetReset = ref(false)
-const scanPreviewController = ref<AbortController | null>(null)
-const scanPageController = ref<AbortController | null>(null)
-const scanTargetHitsController = ref<AbortController | null>(null)
+let scanController: AbortController | null = null
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let latestSearchRequestId = 0
 let latestHydrateRequestId = 0
@@ -325,13 +323,46 @@ async function loadSingleTargetKline() {
   }
 }
 
+function cancelScanRequest() {
+  scanController?.abort()
+  scanController = null
+  scanLoading.value = false
+  scanStatusMessage.value = ''
+}
+
+// The list request, hit dates and candles belong to the same user action.
+async function runScanRequest(status: string, load: (signal: AbortSignal) => Promise<void>) {
+  scanController?.abort()
+  const controller = new AbortController()
+  scanController = controller
+  scanLoading.value = Boolean(status)
+  scanStatusMessage.value = status
+  error.value = ''
+  try {
+    await load(controller.signal)
+  } catch (cause) {
+    if (!controller.signal.aborted) error.value = getErrorMessage(cause)
+  } finally {
+    if (scanController === controller) {
+      scanController = null
+      scanLoading.value = false
+      scanStatusMessage.value = ''
+    }
+  }
+}
+
 function resetScanPreviewState() {
+  cancelScanRequest()
   scanResultId.value = ''
   scanPage.value = 1
   scanTotalEventCount.value = 0
   scanMatchedEventCount.value = 0
   scanTradableEventCount.value = 0
   scanPreviewEvents.value = []
+  clearScanSelection()
+}
+
+function clearScanSelection() {
   selectedScanEventId.value = null
   scanHitDates.value = []
   scanSellTriggerDates.value = []
@@ -358,78 +389,44 @@ function applyScanEventPage(payload: {
   scanPageSize.value = payload.page_size
 }
 
-async function loadScanEventChart(event: QuantScanEvent | null) {
-  if (!event) {
-    scanCandles.value = []
-    scanSymbolCode.value = ''
-    scanSymbolName.value = ''
-    return
-  }
+async function loadScanSelection(event: QuantScanEvent | null, signal: AbortSignal) {
+  clearScanSelection()
+  if (!event || !scanResultId.value) return
+  selectedScanEventId.value = event.event_id
   try {
-    scanCandles.value =
-      event.target_type === 'stock' ? await fetchKline(event.target_code) : await fetchEtfKline(event.target_code)
-    scanSymbolCode.value = event.target_code
-    scanSymbolName.value = event.target_name
+    const hits = await fetchQuantSequenceScanTargetHits(scanResultId.value, event.target_code, { signal })
+    if (signal.aborted) return
+    scanHitDates.value = hits.hit_dates
+    scanSellTriggerDates.value = hits.sell_trigger_dates ?? []
   } catch (cause) {
-    scanCandles.value = []
+    if (signal.aborted) return
+    // A failed hit lookup should not prevent viewing the requested candles.
     error.value = getErrorMessage(cause)
   }
+  const prices = event.target_type === 'stock'
+    ? await fetchKline(event.target_code, { signal })
+    : await fetchEtfKline(event.target_code, { signal })
+  if (signal.aborted) return
+  scanCandles.value = prices
+  scanSymbolCode.value = event.target_code
+  scanSymbolName.value = event.target_name
 }
 
-async function loadScanTargetHits(event: QuantScanEvent | null) {
-  if (!event || !scanResultId.value) {
-    scanHitDates.value = []
-    scanSellTriggerDates.value = []
-    return
-  }
-  scanTargetHitsController.value?.abort()
-  const controller = new AbortController()
-  scanTargetHitsController.value = controller
-  try {
-    const result = await fetchQuantSequenceScanTargetHits(scanResultId.value, event.target_code, { signal: controller.signal })
-    scanHitDates.value = result.hit_dates
-    scanSellTriggerDates.value = result.sell_trigger_dates ?? []
-  } catch (cause) {
-    if ((cause as { name?: string }).name !== 'CanceledError') {
-      error.value = getErrorMessage(cause)
-      scanHitDates.value = []
-      scanSellTriggerDates.value = []
-    }
-  } finally {
-    if (scanTargetHitsController.value === controller) scanTargetHitsController.value = null
-  }
-}
-
-async function selectScanEvent(event: QuantScanEvent) {
-  selectedScanEventId.value = event.event_id
-  await loadScanTargetHits(event)
-  await loadScanEventChart(event)
+function selectScanEvent(event: QuantScanEvent) {
+  return runScanRequest('', signal => loadScanSelection(event, signal))
 }
 
 async function loadScanEventsPage(page: number) {
-  if (!scanResultId.value) return
-  scanPageController.value?.abort()
-  const controller = new AbortController()
-  scanPageController.value = controller
-  scanLoading.value = true
-  scanStatusMessage.value = `正在加载第 ${page} 页事件...`
-  try {
-    const result = await fetchQuantSequenceScanEvents(scanResultId.value, page, scanPageSize.value, { signal: controller.signal })
+  const resultId = scanResultId.value
+  if (!resultId) return
+  await runScanRequest(`正在加载第 ${page} 页事件...`, async signal => {
+    const result = await fetchQuantSequenceScanEvents(resultId, page, scanPageSize.value, { signal })
+    if (signal.aborted) return
     applyScanEventPage(result)
     const next =
       result.matched_events.find((item) => item.event_id === selectedScanEventId.value) ?? result.matched_events[0] ?? null
-    selectedScanEventId.value = next?.event_id ?? null
-    await loadScanTargetHits(next)
-    await loadScanEventChart(next)
-  } catch (cause) {
-    if ((cause as { name?: string }).name !== 'CanceledError') error.value = getErrorMessage(cause)
-  } finally {
-    if (scanPageController.value === controller) {
-      scanPageController.value = null
-      scanLoading.value = false
-      scanStatusMessage.value = ''
-    }
-  }
+    await loadScanSelection(next, signal)
+  })
 }
 
 const buyValidation = computed(() => normalizeSequenceGroups(buyRuleDrafts.value))
@@ -766,16 +763,8 @@ async function executeMarketScan() {
     return
   }
 
-  scanPreviewController.value?.abort()
-  scanPageController.value?.abort()
-  scanTargetHitsController.value?.abort()
-
-  const controller = new AbortController()
-  scanPreviewController.value = controller
   resetScanPreviewState()
-  scanLoading.value = true
-  scanStatusMessage.value = '正在扫描全市场...'
-  try {
+  await runScanRequest('正在扫描全市场...', async signal => {
     const result = await previewQuantSequenceScan(
       {
         strategy_type: targetType.value,
@@ -785,33 +774,14 @@ async function executeMarketScan() {
         scan_start_date: scanStartDate.value,
         scan_end_date: scanEndDate.value,
       },
-      { signal: controller.signal },
+      { signal },
     )
+    if (signal.aborted) return
     applyScanEventPage(result)
     const first = result.matched_events[0] ?? null
-    selectedScanEventId.value = first?.event_id ?? null
-    if (first) {
-      scanStatusMessage.value = '扫描完成，正在加载命中详情...'
-      await loadScanTargetHits(first)
-      await loadScanEventChart(first)
-    } else {
-      scanHitDates.value = []
-      scanSellTriggerDates.value = []
-      await loadScanEventChart(null)
-    }
-  } catch (cause) {
-    if ((cause as { name?: string }).name !== 'CanceledError') {
-      resetScanPreviewState()
-      await loadScanEventChart(null)
-      error.value = getErrorMessage(cause)
-    }
-  } finally {
-    if (scanPreviewController.value === controller) {
-      scanPreviewController.value = null
-      scanLoading.value = false
-      scanStatusMessage.value = ''
-    }
-  }
+    if (first) scanStatusMessage.value = '扫描完成，正在加载命中详情...'
+    await loadScanSelection(first, signal)
+  })
 }
 
 function applyLoadedStrategy(strategy: QuantStrategyConfig) {
@@ -840,10 +810,11 @@ function applyLoadedStrategy(strategy: QuantStrategyConfig) {
 
 async function hydrateStrategyFromRoute() {
   const strategyId = getStrategyIdFromRoute()
-  if (!strategyId) return
   const requestId = ++latestHydrateRequestId
-  suppressTargetReset.value = true
+  resetScanPreviewState()
+  suppressTargetReset.value = false
   strategyLoadMessage.value = ''
+  if (!strategyId) return
   error.value = ''
   saveError.value = ''
   try {
@@ -853,9 +824,11 @@ async function hydrateStrategyFromRoute() {
       error.value = '当前策略不是条件策略，无法加载到条件策略页面'
       return
     }
+    suppressTargetReset.value = true
     applyLoadedStrategy(strategy)
     await nextTick()
     if (requestId !== latestHydrateRequestId) return
+    suppressTargetReset.value = false
     if (sequenceMode.value === 'market_scan') await executeMarketScan()
     else {
       const ok = await loadSingleTargetKline()
@@ -866,15 +839,14 @@ async function hydrateStrategyFromRoute() {
   } catch (cause) {
     if (requestId === latestHydrateRequestId) error.value = getErrorMessage(cause)
   } finally {
-    if (requestId === latestHydrateRequestId) {
-      await nextTick()
-      suppressTargetReset.value = false
-    }
+    if (requestId === latestHydrateRequestId) suppressTargetReset.value = false
   }
 }
 
 watch(sequenceMode, () => {
   if (suppressTargetReset.value) return
+  latestHydrateRequestId++
+  strategyLoadMessage.value = ''
   error.value = ''
   saveError.value = ''
   saveMessage.value = ''
@@ -891,6 +863,9 @@ watch(sequenceMode, () => {
 
 watch(targetType, () => {
   if (suppressTargetReset.value) return
+  latestHydrateRequestId++
+  strategyLoadMessage.value = ''
+  error.value = ''
   targetOptions.value = []
   showSuggestions.value = false
   resetScanPreviewState()
@@ -903,13 +878,7 @@ watch(targetType, () => {
   }
 })
 
-watch(
-  () => route.fullPath,
-  (value, previousValue) => {
-    if (value !== previousValue) void hydrateStrategyFromRoute()
-  },
-  { immediate: true },
-)
+watch(getStrategyIdFromRoute, () => void hydrateStrategyFromRoute(), { immediate: true })
 
 onMounted(async () => {
   await ensureBreadthLoaded()
@@ -917,9 +886,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
-  scanPreviewController.value?.abort()
-  scanPageController.value?.abort()
-  scanTargetHitsController.value?.abort()
+  latestHydrateRequestId++
+  cancelScanRequest()
 })
 </script>
 

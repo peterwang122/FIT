@@ -3287,6 +3287,12 @@ function syncCrosshair(sourceKey: PanelKey, param: MouseEventParams<Time>) {
   }
 }
 
+// A failed request leaves the earliest date unchanged. Re-arm only on a new
+// user gesture so range changes during redraw cannot start a retry loop.
+function beginHistoryGesture() {
+  if (!props.loadingMoreHistory && props.hasMoreHistory) lastRequestedHistoryBoundary = null
+}
+
 function maybeRequestMoreHistory(range: LogicalRange | null) {
   if (!range || !props.hasMoreHistory || props.loadingMoreHistory || !mainCandles.value.length) {
     return
@@ -3344,6 +3350,7 @@ function applyDefaultVisibleRange() {
 }
 
 function zoomChart(direction: 'in' | 'out') {
+  if (direction === 'out') beginHistoryGesture()
   const mainChart = charts.main
   if (!mainChart || !mainCandles.value.length) {
     return
@@ -4484,7 +4491,14 @@ onBeforeUnmount(() => {
     <p v-if="renderError" class="error">{{ renderError }}</p>
     <p v-if="!loading && !sortedCandles.length" class="muted">当前没有可展示的指数历史数据。</p>
 
-    <div class="quant-panel"><div class="quant-panel-head"><h3>主图</h3><div class="quant-legend"><span v-for="item in mainLegend" :key="item.label" class="quant-legend-item"><i :style="{ background: item.color }"></i>{{ item.label }}</span></div></div><div ref="mainContainerRef" class="quant-panel-chart quant-panel-chart-main"></div></div>
+    <div class="quant-panel"><div class="quant-panel-head"><h3>主图</h3><div class="quant-legend"><span v-for="item in mainLegend" :key="item.label" class="quant-legend-item"><i :style="{ background: item.color }"></i>{{ item.label }}</span></div></div>
+      <div
+        ref="mainContainerRef"
+        class="quant-panel-chart quant-panel-chart-main"
+        @pointerdown.capture="beginHistoryGesture"
+        @wheel.capture.passive="beginHistoryGesture"
+      ></div>
+    </div>
 
     <div class="quant-subpanel-switches"><span class="quant-subpanel-switches-label">副图指标</span><button v-for="option in availableSubPanelOptions" :key="option.key" type="button" class="quant-switch" :class="{ active: isSubPanelVisible(option.key) }" @click="toggleSubPanel(option.key)">{{ option.label }}</button></div>
 

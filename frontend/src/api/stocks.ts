@@ -62,8 +62,8 @@ export async function fetchMeta() {
   return data.data
 }
 
-export async function fetchKline(tsCode: string) {
-  const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/${tsCode}/kline`)
+export async function fetchKline(tsCode: string, options: RequestOptions = {}) {
+  const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/${tsCode}/kline`, { signal: options.signal })
   return data.data
 }
 
@@ -72,8 +72,8 @@ export async function fetchHfqKline(tsCode: string) {
   return data.data
 }
 
-export async function fetchEtfKline(etfCode: string) {
-  const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/etfs/${etfCode}/kline`)
+export async function fetchEtfKline(etfCode: string, options: RequestOptions = {}) {
+  const { data } = await http.get<ApiResponse<KlineCandle[]>>(`/stocks/etfs/${etfCode}/kline`, { signal: options.signal })
   return data.data
 }
 

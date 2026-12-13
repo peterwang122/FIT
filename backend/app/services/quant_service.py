@@ -6175,9 +6175,11 @@ class QuantService:
         return signal_rank < active_sell_rank
 
     def _build_market_scan_events(
-        self, payload: dict, *, for_notification: bool = False
+        self, payload: dict, *, notification_date: date | None = None
     ) -> tuple[dict, list[dict]]:
         normalized_payload = self._normalize_scan_payload(payload)
+        for_notification = notification_date is not None
+        cutoff = notification_date or normalized_payload["scan_end_date"]
         requires_full_price_history = self._sequence_groups_require_full_price_history(
             normalized_payload["buy_sequence_groups"]
         )
@@ -6194,9 +6196,9 @@ class QuantService:
         sell_trigger = trade_config.get("sell_trigger")
         uses_dynamic_sell = isinstance(sell_trigger, dict) and bool(sell_trigger.get("enabled"))
         query_end_date = (
-            normalized_payload["scan_end_date"] + timedelta(days=30)
+            cutoff + timedelta(days=30)
             if uses_dynamic_sell and not for_notification
-            else normalized_payload["scan_end_date"]
+            else cutoff
         )
         if strategy_type == "stock":
             scan_universe = self.stock_service.list_stock_scan_universe(
@@ -6230,7 +6232,7 @@ class QuantService:
         buy_basis = str(trade_config["buy_price_basis"])
         sell_basis = str(trade_config["sell_price_basis"])
         scan_start_date_text = normalized_payload["scan_start_date"].isoformat()
-        scan_end_date_text = normalized_payload["scan_end_date"].isoformat()
+        scan_end_date_text = cutoff.isoformat()
 
         if for_notification:
             market_values = {
@@ -6260,6 +6262,8 @@ class QuantService:
                         row for row in target_candles if _date_text(row["trade_date"]) <= scan_end_date_text
                     ]
                 if not target_candles or _date_text(target_candles[-1]["trade_date"]) != scan_end_date_text:
+                    continue
+                if (_finite_float(target_candles[-1].get("close")) or 0) <= 0:
                     continue
                 has_basis_quotes = True
             snapshots = self._build_scan_snapshots(
@@ -6312,8 +6316,8 @@ class QuantService:
                     disabled_reason = "买入日期不足"
                 else:
                     buy_candle = target_candles[buy_index]
-                    buy_date = buy_candle["trade_date"]
-                    buy_price = float(buy_candle[buy_basis])
+                    buy_date = _date_text(buy_candle["trade_date"])
+                    buy_price = _finite_float(buy_candle.get(buy_basis))
                     buy_rank = (buy_index, self._scan_execution_order(buy_basis))
 
                 if buy_rank is not None and self._scan_event_is_during_open_position(
@@ -6352,19 +6356,28 @@ class QuantService:
                             else:
                                 sell_candle = target_candles[execution_index]
                                 sell_date = _date_text(sell_candle.get("trade_date"))
-                                sell_price = float(sell_candle[sell_basis])
+                                sell_price = _finite_float(sell_candle.get(sell_basis))
                         else:
                             sell_reason = "fallback_end"
                             sell_candle = target_candles[fallback_sell_index]
                             sell_date = _date_text(sell_candle.get("trade_date"))
-                            sell_price = float(sell_candle["close"])
+                            sell_price = _finite_float(sell_candle.get("close"))
                 elif tradable and sell_index >= len(target_candles):
                     tradable = False
                     disabled_reason = "卖出日期不足"
                 elif tradable:
                     sell_candle = target_candles[sell_index]
                     sell_date = _date_text(sell_candle.get("trade_date"))
-                    sell_price = float(sell_candle[sell_basis])
+                    sell_price = _finite_float(sell_candle.get(sell_basis))
+
+                if for_notification and buy_rank is not None and lot_rule and (buy_price or 0) > 0:
+                    # The observation cutoff is not the strategy's liquidation date.
+                    # A prior entry with no exit yet suppresses subsequent signals
+                    # for this target through the close of the notification day.
+                    if sell_date is None or (
+                        sell_reason == "fallback_end" and cutoff < normalized_payload["scan_end_date"]
+                    ):
+                        break
 
                 if tradable and buy_date and sell_date:
                     if uses_dynamic_sell and sell_reason == "fallback_end":
@@ -7804,12 +7817,11 @@ class QuantService:
 
         # Use the full event set as of the notification date. Interactive previews
         # are paginated and can include later prices for a dynamic exit.
-        payload["scan_end_date"] = basis
         try:
             # Roll back only this strategy's failed read, without losing the
             # enclosing task transaction or suppressing other strategies.
             with self.db.begin_nested():
-                _, events = self._build_market_scan_events(payload, for_notification=True)
+                _, events = self._build_market_scan_events(payload, notification_date=basis)
         except SQLAlchemyError:
             return {**summary, "signal_text": "数据不完整", "note": "扫描行情暂时无法读取，请稍后重试"}
         except ValueError as exc:
@@ -8390,6 +8402,7 @@ class QuantService:
             }
             return {
                 "strategy": self._serialize_strategy(strategy),
+                "engine_version": scan_result["engine_version"],
                 "cumulative_return_pct": scan_result["cumulative_return_pct"],
                 "annualized_return_pct": scan_result["annualized_return_pct"],
                 "max_drawdown_pct": scan_result["max_drawdown_pct"],

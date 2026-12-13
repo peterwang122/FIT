@@ -918,6 +918,7 @@ class QuantSequenceScanBacktestResponse(BaseModel):
 
 class QuantEquityCurveResponse(BaseModel):
     strategy: QuantStrategyConfigResponse
+    engine_version: str | None = None
     cumulative_return_pct: float
     annualized_return_pct: float
     max_drawdown_pct: float

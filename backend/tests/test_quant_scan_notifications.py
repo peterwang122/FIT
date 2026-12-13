@@ -71,6 +71,32 @@ def test_dynamic_exit_scan_never_reads_post_notification_candles():
     assert service.stock_service.list_stock_scan_universe.call_args.kwargs["end_date"] == BASIS
 
 
+@pytest.mark.parametrize("exit_mode, expected", [
+    ("fixed_pending", None), ("fixed_sold", "blue"),
+    ("dynamic_pending", None), ("dynamic_triggered_today", None),
+    ("dynamic_sold", "blue"), ("dynamic_real_end", "blue"),
+])
+def test_notification_cutoff_does_not_create_an_artificial_exit(exit_mode, expected):
+    settings = {"buy_offset_trading_days": 1, "sell_offset_trading_days": 2}
+    if exit_mode.startswith("dynamic"):
+        settings["sell_trigger"] = {"enabled": True, "operator": "gt", "target": "ma-1"}
+    service = service_for(strategy(
+        scan_trade_config=settings,
+        scan_end_date=BASIS if exit_mode == "dynamic_real_end" else date(2026, 1, 12),
+    ))
+    row = target("A", 7 if exit_mode == "fixed_pending" else 6)
+    row["candles"][-1]["pct_chg"] = 2
+    if exit_mode == "dynamic_triggered_today":
+        row["candles"][-1].update(close=11, high=11)
+    if exit_mode == "dynamic_sold":
+        row["candles"][-2].update(close=11, high=11)
+    service.stock_service.list_stock_scan_universe.return_value = {"A": row}
+    item, = service.list_strategy_notification_summaries([7], 2, BASIS)
+    assert item["signal"] == expected
+    assert item["signal_text"] == ("蓝" if expected else "无操作")
+    assert service.stock_service.list_stock_scan_universe.call_args.kwargs["end_date"] == BASIS
+
+
 @pytest.mark.parametrize("day,label", [(date(2026, 1, 2), "未开始"), (date(2026, 1, 13), "已结束")])
 def test_outside_scan_window_does_not_resend_old_signal(day, label):
     service = service_for(strategy())
@@ -89,10 +115,14 @@ def test_invalid_saved_dates_do_not_hide_other_strategies(invalid_date):
     assert valid["signal"] == "blue"
 
 
-def test_missing_basis_day_is_not_reported_as_no_match():
+@pytest.mark.parametrize("missing", ["row", "price"])
+def test_missing_basis_day_is_not_reported_as_no_match(missing):
     service = service_for(strategy())
     stale = target("A", 7)
-    stale["candles"].pop()
+    if missing == "row":
+        stale["candles"].pop()
+    else:
+        stale["candles"][-1]["close"] = 0
     service.stock_service.list_stock_scan_universe.return_value = {"A": stale}
     item, = service.list_strategy_notification_summaries([7], 2, BASIS)
     assert item["signal_text"] == "数据不完整" and item["signal"] is None

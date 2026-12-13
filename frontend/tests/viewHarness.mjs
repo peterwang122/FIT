@@ -35,7 +35,7 @@ export function viewSetup(filename, { render = false } = {}) {
     compilerOptions: { bindingMetadata: script.bindings, isTS: true },
   }).code)({ vue, 'vue/server-renderer': renderer }).ssrRender
 
-  return (test, imports) => {
+  return (test, imports, { props = {}, emit = () => {} } = {}) => {
     const scope = vue.effectScope()
     test.after(() => scope.stop())
     const component = module({
@@ -43,12 +43,19 @@ export function viewSetup(filename, { render = false } = {}) {
       'vue-router': { useRoute: () => ({ query: {} }), useRouter: () => ({}) },
       ...imports,
     }).default
-    const state = scope.run(() => vue.proxyRefs(component.setup({}, { expose() {} })))
+    const defaults = {}
+    for (const [key, spec] of Object.entries(component.props ?? {})) {
+      if (!spec || !Object.hasOwn(spec, 'default')) continue
+      defaults[key] = typeof spec.default === 'function' ? spec.default() : spec.default
+    }
+    const input = vue.shallowReactive({ ...defaults, ...props })
+    const state = scope.run(() => vue.proxyRefs(component.setup(input, { expose() {}, emit })))
     return {
       state,
+      props: input,
       html() {
         let text = ''
-        ssr({}, chunk => { text += chunk }, null, {}, {}, state)
+        ssr(input, chunk => { text += chunk }, null, {}, input, state)
         return text
       },
     }
