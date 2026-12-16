@@ -6,7 +6,7 @@ import httpx
 from celery import Task
 
 from app.core.config import settings
-from app.core.redis_client import redis_client
+from app.core.redis_client import redis_client, release_lock
 from app.workers.celery_app import celery_app
 
 
@@ -49,8 +49,10 @@ def run_stock_data_collection_request(
     request_id: str | None = None,
 ):
     lock_key = _collector_lock_key(ts_code=ts_code, start_date=start_date, end_date=end_date)
-    owner_token = request_id or f"manual:{uuid4()}"
-    lock_acquired = redis_client.set(lock_key, owner_token, nx=True, ex=settings.collector_dedupe_lock_ttl_seconds)
+    owner_token = f"{request_id or 'manual'}:{uuid4()}"
+    lock_acquired = redis_client.set(
+        lock_key, owner_token, nx=True, ex=max(settings.collector_dedupe_lock_ttl_seconds, settings.collector_timeout_seconds + 300),
+    )
     if not lock_acquired:
         return {
             "requested_at": date.today().isoformat(),
@@ -78,9 +80,7 @@ def run_stock_data_collection_request(
                 "upstream_response": response.json(),
             }
     finally:
-        owner = redis_client.get(lock_key)
-        if owner == owner_token:
-            redis_client.delete(lock_key)
+        release_lock(redis_client, lock_key, owner_token)
 
 
 def run_stock_hfq_collection_request(
@@ -90,8 +90,10 @@ def run_stock_hfq_collection_request(
     request_id: str | None = None,
 ):
     lock_key = _stock_temp_lock_key(stock_code=stock_code, start_date=start_date, end_date=end_date)
-    owner_token = request_id or f"manual:{uuid4()}"
-    lock_acquired = redis_client.set(lock_key, owner_token, nx=True, ex=settings.collector_dedupe_lock_ttl_seconds)
+    owner_token = f"{request_id or 'manual'}:{uuid4()}"
+    lock_acquired = redis_client.set(
+        lock_key, owner_token, nx=True, ex=max(settings.collector_dedupe_lock_ttl_seconds, settings.stock_temp_service_timeout_seconds + 300),
+    )
     if not lock_acquired:
         return {
             "requested_at": date.today().isoformat(),
@@ -125,9 +127,7 @@ def run_stock_hfq_collection_request(
                 "upstream_response": response_json,
             }
     finally:
-        owner = redis_client.get(lock_key)
-        if owner == owner_token:
-            redis_client.delete(lock_key)
+        release_lock(redis_client, lock_key, owner_token)
 
 
 def run_index_daily_collection_request(
@@ -156,8 +156,10 @@ def run_forex_collection_request(
         raise ValueError("symbol_code is required")
 
     lock_key = _forex_temp_lock_key(normalized_code)
-    owner_token = request_id or f"manual:{uuid4()}"
-    lock_acquired = redis_client.set(lock_key, owner_token, nx=True, ex=settings.collector_dedupe_lock_ttl_seconds)
+    owner_token = f"{request_id or 'manual'}:{uuid4()}"
+    lock_acquired = redis_client.set(
+        lock_key, owner_token, nx=True, ex=max(settings.collector_dedupe_lock_ttl_seconds, settings.stock_temp_service_timeout_seconds + 300),
+    )
     if not lock_acquired:
         return {
             "requested_at": date.today().isoformat(),
@@ -195,9 +197,7 @@ def run_forex_collection_request(
                     "upstream_response": response_json,
                 }
     finally:
-        owner = redis_client.get(lock_key)
-        if owner == owner_token:
-            redis_client.delete(lock_key)
+        release_lock(redis_client, lock_key, owner_token)
 
 
 def run_daily_collection_request(
@@ -206,6 +206,7 @@ def run_daily_collection_request(
     request_id: str | None = None,
     dedupe_lock_key: str | None = None,
     payload: dict | None = None,
+    max_attempts: int | None = None,
 ):
     normalized_key = str(collector_key or "").strip().lower()
     normalized_endpoint = str(endpoint or "").strip()
@@ -215,7 +216,7 @@ def run_daily_collection_request(
         raise ValueError("endpoint must start with '/'")
 
     lock_key = dedupe_lock_key or _daily_temp_lock_key(normalized_key)
-    owner_token = request_id or f"manual:{uuid4()}"
+    owner_token = f"{request_id or 'manual'}:{uuid4()}"
     request_timeout_seconds = (
         int(settings.option_minute_daily_service_timeout_seconds)
         if normalized_key == "option_minute_daily"
@@ -238,7 +239,7 @@ def run_daily_collection_request(
             timeout=request_timeout_seconds,
             trust_env=False,
         ) as client:
-            max_attempts = max(1, int(settings.stock_temp_daily_task_max_retries))
+            max_attempts = max(1, int(settings.stock_temp_daily_task_max_retries if max_attempts is None else max_attempts))
             for attempt in range(1, max_attempts + 1):
                 try:
                     response = client.post(normalized_endpoint, json=payload or {})
@@ -291,9 +292,7 @@ def run_daily_collection_request(
                     "upstream_response": response_json,
                 }
     finally:
-        owner = redis_client.get(lock_key)
-        if owner == owner_token:
-            redis_client.delete(lock_key)
+        release_lock(redis_client, lock_key, owner_token)
 
 
 @celery_app.task(

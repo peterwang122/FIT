@@ -124,10 +124,34 @@ python scripts/dev.py api
 
 ### 5.3 启动 Celery Worker
 
+在仓库根目录为每个 worker 单独打开终端，先执行 `conda activate FIT`。完整环境需要下表中的六个进程。每个 worker 只监听一个队列，预取倍数为 1。Windows 使用 solo 池，每个进程并发 1。
+
+| 启动命令 | 队列 | macOS / Linux 并发 | 用途 |
+| --- | --- | ---: | --- |
+| `python scripts/dev.py worker` | `celery` | 1 | 看门狗、默认任务、旧版遗留消息 |
+| `python scripts/dev.py scheduler_worker` | `fit-scheduler` | 1 | 计划生成、投递、恢复与跨日检查 |
+| `python scripts/dev.py notifications_worker` | `fit-notifications` | 1 | 任务中心通知 |
+| `python scripts/dev.py collections_worker` | `fit-collections` | 2 | 常规采集、单只 HFQ 和直接调用的采集任务 |
+| `python scripts/dev.py long_worker` | `fit-long` | 1 | 期权分钟、交易所期权及统计、交易所官方股票、抖音情绪采集 |
+| `python scripts/dev.py wechat_worker` | `wechat-miniapp` | 1 | 微信小程序同步 |
+
+路由和并发配置见 [queues.py](backend/app/workers/queues.py)。只启动 `worker` 时，手动发出的采集和通知也会等待相应的专用进程。
+
+#### macOS 已有服务切换
+
+launchd 沿用 `com.fit.worker` 和 `com.fit.wechat-worker`。安装脚本使用表中命令末尾的服务名。以下命令只写入四个新增服务的 plist，不会加载或重启服务。
+
 ```bash
-conda activate FIT
-python scripts/dev.py worker
+python scripts/install_launchd.py --write-only scheduler_worker notifications_worker collections_worker long_worker
 ```
+
+去掉 `--write-only` 会卸载并重新加载指定服务。切换前先检查正在执行、已预取、定时重试的任务和队列积压，在维护窗口按以下顺序操作。
+
+1. 在 `backend` 运行 `python -m app.db.scheduler_upgrade` 预检，确认后加 `--apply` 执行兼容旧版本的增量迁移。再次运行预检须显示 0 项。空库先通过 API 初始化。
+2. 切换前核对当日运行、在途任务和重试。保留已有消费者处理旧版消息，切换 Beat 时确保前一轮调度已结束。
+3. 先加载四个新增 worker，微信队列空闲时更新微信进程。在 `backend` 目录运行 `python -m celery -A app.workers.celery_app inspect active_queues`，核对每个专用队列都有消费者。
+4. 更新 API 和唯一的 Beat。原 `celery` 进程如有预约重试，保留至排空后才更新。按[调度升级说明](docs/SCHEDULER_UPGRADE.md)复查订阅、积压和运行记录。
+5. 如需回滚，先暂停新增投递，保留新队列的消费者直到消息处理完毕，核对运行记录后再切回。不要清空队列或重复提交同一任务。
 
 ### 5.4 启动 Celery Beat
 
@@ -136,13 +160,7 @@ conda activate FIT
 python scripts/dev.py beat
 ```
 
-这一步很重要：
-
-- **现在 Celery 不是只启动一个服务就够了**
-- 如果你只启动 `worker`，手动触发任务通常能跑，但**定时任务不会按时间自动触发**
-- 要让任务中心里的“定时采集 / 定时通知”正常工作，必须同时启动：
-  - `worker`
-  - `beat`
+同一环境只运行一个 Beat。它定时投递调度任务，由调度 worker 分发给对应的专用 worker。
 
 ### 5.5 启动前端
 
@@ -155,12 +173,12 @@ python scripts/dev.py frontend
 
 - 前端：[http://127.0.0.1:5173](http://127.0.0.1:5173)
 
-## 6. 本地开发时最常见的 4 个进程
+## 6. 本地开发时最常见的 4 组进程
 
 如果你是完整开发任务中心、回测、通知这套链路，通常要同时跑这 4 组：
 
 1. `uvicorn`
-2. `celery worker`
+2. 5.3 节的六个 Celery worker
 3. `celery beat`
 4. `vite`
 
@@ -233,13 +251,10 @@ python scripts/dev.py frontend
 
 ### 11.1 任务中心里定时任务不执行
 
-通常是因为你只启动了 `worker`，没有启动 `beat`。
-
-请确认下面两个进程都在跑：
+先检查 `beat` 和 `scheduler_worker`。如果运行记录已创建却一直排队，再核对 5.3 节对应队列有无消费者。在 `backend` 目录执行以下命令查看订阅。
 
 ```bash
-python scripts/dev.py worker
-python scripts/dev.py beat
+python -m celery -A app.workers.celery_app inspect active_queues
 ```
 
 ### 11.2 Flower 打得开，但任务还是不自动跑
@@ -248,7 +263,7 @@ Flower 只是监控，不是调度器。
 
 你还需要：
 
-- `worker`
+- `worker` 及对应的专用 worker
 - `beat`
 
 ### 11.3 手机验证码发不出去
@@ -280,7 +295,7 @@ Flower 只是监控，不是调度器。
 
 - 采集端已经按 `docs/STOCK_HFQ_COLLECTION_MIGRATION.md` 切到 `hfq`
 - `COLLECTOR_BASE_URL` 正确
-- Celery worker 正常运行
+- `collections_worker` 正常运行
 
 ## 12. 推荐启动命令汇总
 
@@ -299,9 +314,15 @@ python scripts/dev.py api
 
 ### Celery Worker
 
+每个进程在单独的终端中运行，均先激活 FIT 环境。
+
 ```bash
 conda activate FIT
 python scripts/dev.py worker
+python scripts/dev.py notifications_worker
+python scripts/dev.py collections_worker
+python scripts/dev.py long_worker
+python scripts/dev.py wechat_worker
 ```
 
 ### Celery Beat

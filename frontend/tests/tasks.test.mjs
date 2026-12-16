@@ -114,3 +114,101 @@ test('a slower run list cannot replace the selected task history', async t => {
   await previous
   assert.equal(state.runs[0].id, 20)
 })
+
+test('history distinguishes missed slots, uncertain checks, linked repairs and legacy records', async t => {
+  const { state, html } = setup(t)
+  state.tasks = [task('cn_macro_cycle_daily')]
+  await state.selectTask(1)
+  state.runs = [
+    { id: 50, trigger_type: 'manual', status: 'success', scheduled_for: '2026-12-15T08:00:00' },
+    { id: 51, trigger_type: 'missed', status: 'missed', delivery_state: 'finished', attempt_count: 0 },
+    { id: 52, trigger_type: 'missed', status: 'review', delivery_state: 'review', summary: '历史计划未确认' },
+    {
+      id: 53, trigger_type: 'recovery', status: 'running', scheduled_for: '2026-12-16T08:00:00',
+      target_date: '2026-12-14', recovery_of_id: 51, queue_name: 'fit-long', attempt_count: 2,
+      delivery_state: 'waiting', next_attempt_at: '2026-12-16T09:01:00',
+    },
+  ]
+  const text = html()
+  assert.match(text, /#50 手动执行/)
+  assert.match(text, /#51 跨日核查[^#]*漏调度[^#]*已尝试 0 次/)
+  assert.match(text, /#52 跨日核查[^#]*待核查[^#]*历史计划未确认/)
+  assert.match(text, /#53 自动复核与补采/)
+  assert.match(text, /目标日 2026-12-14 · 原记录 #51 · 长任务队列 · 等待下次轮询 · 已尝试 2 次 · 下次检查 2026-12-16 09:01:00/)
+  assert.equal(text.match(/目标日 2026/g)?.length, 1)
+  assert.doesNotMatch(text, /null|undefined/)
+})
+
+test('published messages, actual execution and channel delivery have separate statuses', async t => {
+  const { state, html } = setup(t)
+  state.tasks = [task('cn_macro_cycle_daily')]
+  await state.selectTask(1)
+  state.runs = [
+    { id: 60, trigger_type: 'schedule', status: 'queued', delivery_state: 'published', queue_name: 'fit-collections' },
+    { id: 61, trigger_type: 'schedule', status: 'success', queue_name: 'fit-notifications',
+      mail_state: 'sent', wechat_state: 'review' },
+    { id: 62, trigger_type: 'manual', status: 'review', mail_state: 'review',
+      summary: '需人工核查', error_message: '连接中断' },
+    { id: 63, trigger_type: 'schedule', status: 'success', mail_state: 'sent', wechat_state: 'sent' },
+  ]
+  const text = html()
+  assert.match(text, /等待执行[^#]*普通采集队列 · 已投递/)
+  assert.match(text, /通知队列[^#]*邮件已发送[^#]*微信小程序待核查/)
+  assert.match(text, /邮件待核查[^#]*需人工核查[^#]*连接中断/)
+  assert.match(text, /微信小程序已同步/)
+})
+
+test('manual requests ignore double clicks and reuse one key after a lost response only', async t => {
+  const calls = []
+  let rejectFirst
+  const api = loadModule('api/tasks.ts')({
+    './client': { http: {
+      post(url, body, config) {
+        calls.push({ url, key: config.headers['Idempotency-Key'] })
+        if (calls.length === 1) return new Promise((_, reject) => { rejectFirst = reject })
+        return { data: { data: { id: 70 + calls.length } } }
+      },
+    } },
+  })
+  const tasks = [task('cn_macro_cycle_daily'), task('forex_daily', { id: 2 })]
+  const { state, html } = setup(t, { runTaskNow: api.runTaskNow, fetchTasks: async () => tasks })
+  state.tasks = tasks
+  await state.selectTask(1)
+  const first = state.runCurrentTask()
+  await state.runCurrentTask()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, '/tasks/1/run')
+  assert.ok(calls[0].key && calls[0].key.length <= 128)
+  rejectFirst(new Error('网络中断'))
+  await first
+  assert.match(html(), /重试上次请求/)
+  await state.selectTask(2)
+  await state.runCurrentTask()
+  assert.notEqual(calls[1].key, calls[0].key)
+  await state.selectTask(1)
+  await state.runCurrentTask()
+  assert.deepEqual(calls[2], calls[0])
+  assert.match(html(), /执行记录 #73/)
+  assert.doesNotMatch(html(), /重试上次请求/)
+  await state.runCurrentTask({ detail: 2 })
+  assert.equal(calls.length, 3)
+  await state.runCurrentTask({ detail: 0 })
+  assert.notEqual(calls[3].key, calls[0].key)
+})
+
+test('explicitly rejected manual requests allow a fresh intent after correction', async t => {
+  const keys = []
+  const { state, html } = setup(t, {
+    runTaskNow: async (_, key) => {
+      keys.push(key)
+      throw { response: { status: 422, data: { detail: '参数有误' } } }
+    },
+  })
+  state.tasks = [task('cn_macro_cycle_daily')]
+  await state.selectTask(1)
+  await state.runCurrentTask({ detail: 1 })
+  assert.match(html(), /参数有误/)
+  assert.doesNotMatch(html(), /重试上次请求/)
+  await state.runCurrentTask({ detail: 1 })
+  assert.notEqual(keys[0], keys[1])
+})

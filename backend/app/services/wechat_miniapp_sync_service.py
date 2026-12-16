@@ -374,7 +374,7 @@ class WechatMiniappSyncService:
             )
         return records
 
-    def build_notification_event(self, *, refresh_request_id: str | None = None) -> dict | None:
+    def build_notification_event(self, *, refresh_request_id: str | None = None, run_id: int | None = None) -> dict | None:
         root = self.db.query(User).filter(User.role == "root").order_by(User.id.asc()).first()
         if root is None:
             return None
@@ -405,9 +405,11 @@ class WechatMiniappSyncService:
             result_date = now.date().isoformat()
             completed_at = now.isoformat() + "+08:00"
         else:
+            query = self.db.query(ScheduledTaskRun)
+            if run_id is not None:
+                query = query.filter(ScheduledTaskRun.id == run_id)
             run = (
-                self.db.query(ScheduledTaskRun)
-                .filter(
+                query.filter(
                     ScheduledTaskRun.scheduled_task_id == task.id,
                     ScheduledTaskRun.trigger_type.in_(("schedule", "manual")),
                     ScheduledTaskRun.status == "success",
@@ -419,6 +421,9 @@ class WechatMiniappSyncService:
                 return None
             basis_match = re.search(r"based on trade date (\d{4}-\d{2}-\d{2})", run.summary or "")
             basis_trade_date = date.fromisoformat(basis_match.group(1)) if basis_match else run.scheduled_for.date()
+            if getattr(run, "plan", None):
+                task = ScheduledTask(**run.plan["task"])
+                basis_trade_date = run.target_date
             event_id = f"event_{task.id}_{run.id}"
             result_date = run.scheduled_for.date().isoformat()
             completed_at = (run.finished_at or run.scheduled_for).isoformat()
@@ -597,10 +602,10 @@ class WechatMiniappSyncService:
                 reports.append(self.push("notification_event", [event]))
         return {"status": "success", "full": full, "reports": reports}
 
-    def sync_notification(self) -> dict:
+    def sync_notification(self, *, run_id: int | None = None) -> dict:
         if not self.enabled:
             return {"status": "disabled"}
-        event = self.build_notification_event()
+        event = self.build_notification_event(run_id=run_id) if run_id is not None else self.build_notification_event()
         if event is None:
             return {"status": "no_event"}
         return {

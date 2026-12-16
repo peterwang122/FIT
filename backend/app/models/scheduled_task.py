@@ -16,6 +16,8 @@ class ScheduledTask(Base):
     schedule_time: Mapped[str] = mapped_column(String(5))
     config_json: Mapped[dict] = mapped_column(JSON, default=dict)
     last_scheduled_date: Mapped[Date | None] = mapped_column(Date, nullable=True)
+    audit_from: Mapped[Date | None] = mapped_column(Date)
+    audit_version: Mapped[str | None] = mapped_column(String(64))
     last_run_at: Mapped[DateTime | None] = mapped_column(DateTime, nullable=True)
     last_run_status: Mapped[str] = mapped_column(String(32), default="")
     last_run_summary: Mapped[str] = mapped_column(Text, default="")

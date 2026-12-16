@@ -1,12 +1,16 @@
+import logging
 import math
 import re
 import smtplib
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -18,8 +22,12 @@ from app.services.market_calendar_service import DEFAULT_MARKET_SCOPE, MarketCal
 from app.services.notification_service import NotificationService
 from app.services.quant_service import QuantService
 from app.services.stock_service import StockService
+from app.services.scheduler_plan import (
+    make_run, manual_key, scheduled_key, should_sync_wechat_notification, slot_day,
+)
 from app.tasks.collector import run_daily_collection_request, run_index_daily_collection_request, run_stock_hfq_collection_request
 
+logger = logging.getLogger(__name__)
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 DELIVERY_ANOMALY_AGE = timedelta(minutes=15)
 SCHEDULE_TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -38,6 +46,10 @@ MANUAL_DOUYIN_EMOTION_FIELDS = {
 
 class TaskRunSkipped(RuntimeError):
     pass
+
+
+class TaskRunSourcePending(TaskRunSkipped):
+    """The source was not ready by its final poll. Permit a verified repair."""
 
 
 class TaskRunPartial(RuntimeError):
@@ -1334,7 +1346,7 @@ class TaskService:
             internal_window = self._polling_window_for_task(task, include_internal=True)
             if internal_window is not None:
                 start_time, end_time, _interval_minutes = internal_window
-                if now.time() < start_time or now.time() > end_time:
+                if now.time() < start_time or now.time().replace(second=0, microsecond=0) > end_time:
                     return None
 
         polling_window = self._polling_window_for_task(task)
@@ -1427,6 +1439,14 @@ class TaskService:
             "id": item.id,
             "scheduled_task_id": item.scheduled_task_id,
             "trigger_type": item.trigger_type,
+            "delivery_state": item.delivery_state,
+            "queue_name": item.queue_name,
+            "target_date": item.target_date,
+            "next_attempt_at": item.next_attempt_at,
+            "attempt_count": item.attempt_count,
+            "recovery_of_id": item.recovery_of_id,
+            "mail_state": item.mail_state,
+            "wechat_state": item.wechat_state,
             "status": item.status,
             "celery_task_id": item.celery_task_id,
             "scheduled_for": item.scheduled_for,
@@ -1941,11 +1961,16 @@ class TaskService:
         previous_task_type = item.task_type
         previous_market_scope = item.market_scope
         previous_stock_code = str((item.config_json or {}).get("stock_code", "")).strip()
+        if self.db.query(ScheduledTaskRun).filter(
+            ScheduledTaskRun.scheduled_task_id == item.id,
+            ScheduledTaskRun.delivery_state.is_not(None),
+            or_(ScheduledTaskRun.status.in_(("queued", "running")),
+                ScheduledTaskRun.wechat_state.in_(("pending", "sending"))),
+        ).first():
+            raise ValueError("任务仍在执行或等待投递，请先停用并等待完成")
         if previous_task_type == "notification":
             self.notification_service.remove_notification_task_requirements(item.id)
-        self.db.query(ScheduledTaskRun).filter(ScheduledTaskRun.scheduled_task_id == item.id).delete(
-            synchronize_session=False
-        )
+        # Keep the run ledger for incident review. Ownership checks still go through the parent.
         self.db.delete(item)
         self.db.commit()
         if previous_task_type == "collection" and previous_market_scope == "cn_stock" and previous_stock_code:
@@ -2023,10 +2048,21 @@ class TaskService:
         self.db.refresh(item)
         return item
 
-    def create_manual_run(self, task_id: int, owner_user_id: int) -> dict:
+    def create_manual_run(self, task_id: int, owner_user_id: int, request_id: str | None = None) -> dict:
         task = self._get_owned_task(task_id, owner_user_id)
         self._require_supported_collector(task)
-        run = self._create_run(task, trigger_type="manual", scheduled_for=self._now())
+        key = manual_key(owner_user_id, task_id, request_id)
+        run = make_run(self, task, self._now(), "manual", key)
+        self.db.add(run)
+        try:
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            existing = self.db.scalar(select(ScheduledTaskRun).where(ScheduledTaskRun.run_key == key))
+            if existing is None:
+                raise
+            return self._serialize_run(existing)
+        self.db.refresh(run)
         return self._serialize_run(run)
 
     def save_manual_douyin_emotions(
@@ -2055,6 +2091,7 @@ class TaskService:
         run = self._create_run(task, trigger_type="manual", scheduled_for=self._now())
         started_at = self._now()
         self._mark_run_state(run, task, status="running", started_at=started_at)
+        data_written = False
         source_file = f"manual:task-{task.id}"
         rows = [
             {
@@ -2159,73 +2196,37 @@ class TaskService:
 
     def enqueue_due_task_runs(self) -> list[int]:
         now = self._now()
-        candidate_tasks = (
-            self.db.query(ScheduledTask)
-            .filter(
-                ScheduledTask.enabled.is_(True),
-            )
-            .all()
-        )
-        created_run_ids: list[int] = []
-        for task in candidate_tasks:
-            scheduled_for = self._due_scheduled_for(task, now)
-            if scheduled_for is None:
-                continue
-            if self._scheduled_run_exists(task.id, scheduled_for):
-                continue
-
-            if self._is_calendar_daily_task(task):
-                run = self._create_run(task, trigger_type="schedule", scheduled_for=scheduled_for)
-                task.last_scheduled_date = now.date()
-                self.db.add(task)
-                self.db.commit()
-                created_run_ids.append(run.id)
-                continue
-
-            if self._is_weekday_daily_task(task):
-                run = self._create_run(task, trigger_type="schedule", scheduled_for=scheduled_for)
-                task.last_scheduled_date = now.date()
-                self.db.add(task)
-                self.db.commit()
-                created_run_ids.append(run.id)
-                continue
-
-            market_scope = self._effective_task_market_scope(task)
-            market_reference_date = self.market_calendar.current_market_date(market_scope, now)
-            if not self.market_calendar.is_trading_day(market_scope, market_reference_date):
-                run = self._create_run(task, trigger_type="schedule", scheduled_for=scheduled_for)
-                self._mark_run_state(
-                    run,
-                    task,
-                    status="skipped",
-                    summary="当前市场休市，已跳过自动调度。",
-                    error_message="",
-                    finished_at=now,
-                )
-                run.summary = "当前市场休市，已跳过自动调度。"
-                task.last_run_summary = run.summary
-                task.last_scheduled_date = market_reference_date
+        tasks = self.db.query(ScheduledTask).filter(ScheduledTask.enabled.is_(True)).all()
+        ids: list[int] = []
+        for task in tasks:
+            try:
+                scheduled_for = self._due_scheduled_for(task, now)
+                if scheduled_for is None or self._scheduled_run_exists(task.id, scheduled_for):
+                    continue
+                day = slot_day(self, task, scheduled_for)
+                message = "" if day else "当前市场休市，已跳过自动调度。"
+                run = make_run(self, task, scheduled_for, "schedule", scheduled_key(task.id, scheduled_for),
+                               status="queued" if day else "skipped", message=message)
+                if not day:
+                    task.last_run_at = now
+                    task.last_run_status = "skipped"
+                    task.last_run_summary = message
+                    task.last_error_message = ""
+                task.last_scheduled_date = day or self.market_calendar.current_market_date(
+                    self._effective_task_market_scope(task), scheduled_for)
                 self.db.add(task)
                 self.db.add(run)
                 self.db.commit()
-                continue
-
-            run = self._create_run(task, trigger_type="schedule", scheduled_for=scheduled_for)
-            task.last_scheduled_date = market_reference_date
-            self.db.add(task)
-            self.db.commit()
-            created_run_ids.append(run.id)
-        return created_run_ids
-
-    def bind_run_celery_task_id(self, run_id: int, celery_task_id: str) -> dict:
-        item = self.db.get(ScheduledTaskRun, run_id)
-        if item is None:
-            raise LookupError("task run not found")
-        item.celery_task_id = celery_task_id
-        self.db.add(item)
-        self.db.commit()
-        self.db.refresh(item)
-        return self._serialize_run(item)
+                if day:
+                    ids.append(run.id)
+            except IntegrityError:
+                self.db.rollback()
+                if not self._scheduled_run_exists(task.id, scheduled_for):
+                    logger.exception("Failed to persist scheduled run for %s", task.id)
+            except Exception:
+                self.db.rollback()
+                logger.exception("Failed to plan task %s", task.id)
+        return ids
 
     def _mark_run_state(
         self,
@@ -2339,6 +2340,9 @@ class TaskService:
         self,
         task: ScheduledTask,
         reference_dt: datetime | None = None,
+        *,
+        frozen_target: date | None = None,
+        before_mail: Callable[[User], None] | None = None,
     ) -> str:
         owner = self.db.get(User, task.owner_user_id)
         if owner is None:
@@ -2347,15 +2351,19 @@ class TaskService:
             raise PermissionError("guest users cannot execute notification tasks")
 
         recipient = str(owner.email or (task.config_json or {}).get("target_email") or "").strip()
+        if frozen_target and recipient != task.config_json.get("target_email"):
+            raise TaskRunSkipped("收件人已变更，本次通知未发送，请核查后手动执行")
         if not recipient:
             raise ValueError("notification task target email is missing")
 
         market_scope = self._normalize_market_scope(task.market_scope)
-        basis_trade_date = self._notification_basis_trade_date(
+        basis_trade_date = frozen_target or self._notification_basis_trade_date(
             market_scope,
             reference_dt or self._now(),
         )
         subject, body = self._build_notification_email(task, owner, basis_trade_date)
+        if before_mail:
+            before_mail(owner)
         self._send_email(recipient, subject, body)
 
         strategy_count = len((task.config_json or {}).get("strategy_ids") or [])
@@ -2819,6 +2827,7 @@ class TaskService:
         task: ScheduledTask,
         reference_dt: datetime | None = None,
         trigger_type: str | None = None,
+        frozen_target: date | None = None,
     ) -> str:
         config = task.config_json or {}
         collector_key = self._normalize_collector_key(
@@ -2838,6 +2847,8 @@ class TaskService:
             if not target_code:
                 raise ValueError("collection task is missing target_code")
             result = run_stock_hfq_collection_request(stock_code=target_code)
+            if str(result.get("status", "")).lower() == "deduplicated":
+                raise TaskRunSkipped("已有相同单股采集正在进行，未重复请求，结果待原任务核验")
             upstream_status = str(result.get("upstream_status", result.get("status", "ok"))).upper()
             if upstream_status == "SUCCESS":
                 return f"{target_name}（{target_code}）采集完成，已刷新数据。"
@@ -2845,7 +2856,7 @@ class TaskService:
                 return f"{target_name}（{target_code}）采集完成，但没有新数据。"
             return f"{target_name}（{target_code}）采集完成，状态：{upstream_status}。"
 
-        explicit_target_trade_date: date | None = None
+        explicit_target_trade_date: date | None = frozen_target
         collection_payload: dict | None = None
         if collector_key in {
             "stock_exchange_official_daily",
@@ -2868,7 +2879,7 @@ class TaskService:
             "index_cn_baifenwei_fear_greed_daily",
             "hk_index_futures_daily",
         }:
-            explicit_target_trade_date = self._collection_target_trade_date_for_task(collector_key, task, reference_dt)
+            explicit_target_trade_date = explicit_target_trade_date or self._collection_target_trade_date_for_task(collector_key, task, reference_dt)
             if collector_key in {
                 "stock_exchange_official_daily",
                 "exchange_option_daily",
@@ -2890,7 +2901,7 @@ class TaskService:
             }:
                 collection_payload = {"target_date": explicit_target_trade_date.isoformat()}
         elif collector_key == "douyin_coze_emotion_daily":
-            explicit_target_trade_date = self._collection_target_trade_date(collector_key, reference_dt)
+            explicit_target_trade_date = explicit_target_trade_date or self._collection_target_trade_date(collector_key, reference_dt)
             collection_payload = {"target_date": explicit_target_trade_date.isoformat()}
             polling_window = (
                 self._polling_window_for_task(task, include_internal=True)
@@ -2996,7 +3007,7 @@ class TaskService:
                         f"将在同一条运行记录内继续检查。",
                         countdown_seconds=interval_minutes * 60,
                     )
-            raise TaskRunSkipped(
+            raise TaskRunSourcePending(
                 f"{label}官方源尚未发布完整：目标交易日 {target_date}，"
                 f"已发布 {available}，应有 {expected}，最近完整日期 {latest_complete}。"
             )
@@ -3018,7 +3029,7 @@ class TaskService:
                         f"官网当前最新 {latest_trade_date}；将在同一条运行记录内继续检查。",
                         countdown_seconds=interval_minutes * 60,
                     )
-            raise TaskRunSkipped(
+            raise TaskRunSourcePending(
                 f"{label}截至 23:55 官网仍未发布目标交易日 {target_date} 的收盘数据，"
                 f"官网当前最新 {latest_trade_date}。"
             )
@@ -3043,7 +3054,7 @@ class TaskService:
                         "将在同一条运行记录内继续检查。",
                         countdown_seconds=interval_minutes * 60,
                     )
-            raise TaskRunSkipped(
+            raise TaskRunSourcePending(
                 f"{label}截至22:25仍缺目标交易日 {target_date} 的 {missing}。"
             )
         if collector_key == "cn_bank_liquidity_daily" and result_status == "SOURCE_NOT_READY":
@@ -3091,7 +3102,7 @@ class TaskService:
                         f"将在同一条运行记录内继续检查。",
                         countdown_seconds=interval_minutes * 60,
                     )
-            raise TaskRunSkipped(
+            raise TaskRunSourcePending(
                 f"{label}截至 23:30 港交所日市况报告仍未完整：目标交易日 {target_date}，"
                 f"已发布 {available}，应有 {expected}。"
             )
@@ -3266,105 +3277,119 @@ class TaskService:
             summary = self._recompute_risk_after_us_credit_spread(label) + summary
         return summary
 
-    def execute_run(self, run_id: int) -> dict:
+    def execute_run(self, run_id: int, *, message_id: str | None = None) -> dict:
         run = self.db.get(ScheduledTaskRun, run_id)
         if run is None:
             raise LookupError("task run not found")
-        task = self.db.get(ScheduledTask, run.scheduled_task_id)
-        if task is None:
+        from app.services.scheduler_delivery import claim, fence, heartbeat, LostClaim
+        from app.services.scheduler_reconcile import offer_repair, update_last
+
+        token = None
+        if run.delivery_state is not None:
+            token = claim(self, run_id, message_id)
+            if not token:
+                return self._serialize_run(self.db.get(ScheduledTaskRun, run_id))
+        elif message_id or run.status != "queued":
+            # Legacy history has no verified schedule or delivery token.
+            return self._serialize_run(run)
+
+        parent = self.db.get(ScheduledTask, run.scheduled_task_id)
+        if parent is None:
             raise LookupError("scheduled task not found")
-
+        plan = run.plan
+        task = ScheduledTask(**plan["task"]) if plan else parent
+        reference_dt, trigger, target_date = run.scheduled_for, run.trigger_type, run.target_date
         started_at = self._now()
-        self._mark_run_state(run, task, status="running", started_at=started_at, summary=run.summary or "正在执行，等待采集结果。")
+        mail_owner = None
 
+        def before_mail(owner):
+            nonlocal mail_owner
+            fence(self, run_id, token, mail_state="sending")
+            self.db.commit()
+            mail_owner = owner
+
+        if token:
+            run.summary = "正在执行，等待结果。"
+            update_last(self.db, run, started_at)
+            self.db.commit()
+        else:
+            self._mark_run_state(run, parent, status="running", started_at=started_at)
+
+        status, summary, error = "success", "", ""
+        retry = failure = None
+        source_pending = False
         try:
-            if task.task_type == "collection":
-                summary = self._execute_collection_task(
-                    task,
-                    reference_dt=run.scheduled_for or started_at,
-                    trigger_type=run.trigger_type,
-                )
-            elif task.task_type == "notification":
-                summary = self._execute_notification_task(
-                    task,
-                    reference_dt=run.scheduled_for or started_at,
-                )
-            else:
-                raise ValueError("unsupported task type")
+            with heartbeat(self, run_id, token) if token else nullcontext():
+                if trigger == "recovery":
+                    from app.services.scheduled_backfill import execute_backfill
+                    from app.services.scheduler_plan import version
+
+                    if not parent.enabled or version(parent) != plan["version"]:
+                        raise TaskRunSkipped("计划已停用或发生变化，取消自动补采，待人工复核")
+                    summary = execute_backfill(self, task, target_date)
+                elif task.task_type == "collection":
+                    summary = self._execute_collection_task(task, reference_dt=reference_dt, trigger_type=trigger,
+                                                            frozen_target=target_date)
+                elif task.task_type == "notification":
+                    options = {"frozen_target": target_date, "before_mail": before_mail} if token else {}
+                    summary = self._execute_notification_task(task, reference_dt=reference_dt, **options)
+                else:
+                    raise ValueError("unsupported task type")
         except TaskRunPartial as exc:
-            self._mark_run_state(
-                run, task, status="partial", summary=str(exc), error_message="", finished_at=self._now()
-            )
-            self.db.refresh(run)
-            return self._serialize_run(run)
+            status, summary = "partial", str(exc)
         except TaskRunSkipped as exc:
-            finished_at = self._now()
-            summary = str(exc)
-            self._mark_run_state(
-                run,
-                task,
-                status="skipped",
-                summary=summary,
-                error_message="",
-                finished_at=finished_at,
-            )
-            self.db.refresh(run)
-            return self._serialize_run(run)
-        except TaskRunTerminalFailure as exc:
-            finished_at = self._now()
-            summary = str(exc)
-            self._mark_run_state(
-                run,
-                task,
-                status="failed",
-                summary=summary,
-                error_message=summary,
-                finished_at=finished_at,
-            )
-            self.db.refresh(run)
-            return self._serialize_run(run)
-        except TaskRunRetryableFailure as exc:
-            finished_at = self._now()
-            summary = str(exc)
-            self._mark_run_state(
-                run,
-                task,
-                status="failed",
-                summary=summary,
-                error_message=summary,
-                finished_at=finished_at,
-            )
-            self.db.refresh(run)
-            return self._serialize_run(run)
+            source_pending = isinstance(exc, TaskRunSourcePending)
+            status, summary = "skipped", str(exc)
+        except (TaskRunTerminalFailure, TaskRunRetryableFailure) as exc:
+            status, summary, error = "failed", str(exc), str(exc)
         except TaskRunPollingPending as exc:
-            self._mark_run_state(
-                run,
-                task,
-                status="running",
-                summary=str(exc),
-                error_message="",
-            )
+            status, summary, retry = "running", str(exc), exc
+        except LostClaim:
             raise
         except Exception as exc:
-            finished_at = self._now()
-            self._mark_run_state(
-                run,
-                task,
-                status="failed",
-                summary="",
-                error_message=str(exc),
-                finished_at=finished_at,
-            )
-            raise
+            status, error, failure = "failed", str(exc), exc
+            if mail_owner is not None:
+                status = "review"
+                summary = "邮件发送结果未知，须人工核查，不自动重发。"
 
-        finished_at = self._now()
-        self._mark_run_state(
-            run,
-            task,
-            status="success",
-            summary=summary,
-            error_message="",
-            finished_at=finished_at,
-        )
+        now = self._now()
+        if token:
+            # Release any stale read snapshot / failed transaction, then fence all final writes.
+            self.db.rollback()
+            fence(self, run_id, token, lease_token=None, lease_until=None)
+            self.db.refresh(run)
+            if retry:
+                # Beat ticks once per minute. 09:34:05 + one tick must reach 09:35:00.
+                tick = now.replace(second=0, microsecond=0)
+                due = tick + timedelta(minutes=math.ceil(retry.countdown_seconds / 60))
+                if trigger == "schedule" and tick < run.deadline_at - timedelta(minutes=1):
+                    due = min(due, run.deadline_at - timedelta(minutes=1))
+                if due >= run.deadline_at or run.attempt_count >= 130:
+                    status, summary, error = "failed", "轮询窗口或次数已耗尽", summary
+                    retry = None
+                else:
+                    run.delivery_state, run.next_attempt_at = "waiting", due
+                    run.celery_task_id, run.publish_count = None, 0
+            if not retry:
+                run.finished_at = now
+                run.delivery_state = "review" if status == "review" else "finished"
+                if status == "failed" or source_pending:
+                    offer_repair(run, now)
+                if mail_owner is not None:
+                    run.mail_state = "sent" if status == "success" else "review"
+                    if should_sync_wechat_notification(
+                        {"status": status, "trigger_type": trigger}, task, mail_owner,
+                    ):
+                        run.wechat_state, run.wechat_due_at, run.wechat_attempts = "pending", now, 0
+            run.status, run.summary, run.error_message = status, summary, error
+            update_last(self.db, run, now)
+            self.db.commit()
+        else:
+            self._mark_run_state(run, parent, status=status, summary=summary, error_message=error,
+                                 finished_at=None if retry else now)
+            if retry:
+                raise retry
+        if failure:
+            raise failure
         self.db.refresh(run)
         return self._serialize_run(run)

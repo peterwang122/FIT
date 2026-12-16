@@ -1,13 +1,14 @@
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps.auth import get_current_user, require_root_user
 from app.core.config import settings
 from app.db.session import get_db
+from app.models.scheduled_task_run import ScheduledTaskRun
 from app.models.user import User
 from app.schemas.common import ApiResponse
 from app.schemas.task import (
@@ -20,7 +21,8 @@ from app.schemas.task import (
     TaskUpdatePayload,
 )
 from app.services.task_service import TaskService
-from app.tasks.scheduler import execute_scheduled_task_run
+from app.services.scheduler_delivery import publish_due
+from app.tasks.scheduler import publish_run
 
 router = APIRouter()
 
@@ -185,12 +187,15 @@ def toggle_task(
 
 
 @router.post("/{task_id}/run", response_model=ApiResponse[ScheduledTaskRunResponse])
-def run_task_now(task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def run_task_now(
+    task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
+    idempotency_key: Annotated[str | None, Header(max_length=128)] = None,
+):
     service = TaskService(db)
     try:
-        item = service.create_manual_run(task_id, current_user.id)
-        async_result = execute_scheduled_task_run.delay(item["id"])
-        item = service.bind_run_celery_task_id(item["id"], async_result.id)
+        item = service.create_manual_run(task_id, current_user.id, idempotency_key)
+        publish_due(service, publish_run, only=item["id"])
+        item = service._serialize_run(db.get(ScheduledTaskRun, item["id"]))
     except Exception as exc:  # noqa: BLE001
         _handle_task_exception(exc)
     return ApiResponse(data=ScheduledTaskRunResponse.model_validate(item))

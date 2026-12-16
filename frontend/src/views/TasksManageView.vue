@@ -25,7 +25,9 @@ import type { StockSymbol } from '../types/stock'
 import type {
   ScheduledTask,
   ScheduledTaskRun,
+  ScheduledTaskTriggerType,
   ScheduledTaskType,
+  TaskDeliveryState,
   TaskMarketScope,
   TaskPayload,
 } from '../types/tasks'
@@ -48,8 +50,41 @@ function formatRunStatus(status: string | null | undefined): string {
   const labels: Record<string, string> = {
     queued: '等待执行', running: '运行中', success: '完成',
     partial: '部分完成', failed: '失败', skipped: '已跳过',
+    review: '待核查', missed: '漏调度',
   }
   return status ? labels[status] || status : '尚未执行'
+}
+
+const triggerLabels: Record<ScheduledTaskTriggerType, string> = {
+  manual: '手动执行', schedule: '定时执行', missed: '跨日核查', recovery: '自动复核与补采',
+}
+const deliveryLabels: Record<TaskDeliveryState, string> = {
+  pending: '待投递', publishing: '投递中', published: '已投递', waiting: '等待下次轮询',
+  running: '运行中', finished: '已结束', review: '待核查',
+}
+const queueLabels: Record<string, string> = {
+  'fit-notifications': '通知队列', 'fit-collections': '普通采集队列', 'fit-long': '长任务队列',
+  'wechat-miniapp': '小程序队列', celery: '默认队列',
+}
+const mailLabels: Record<string, string> = {
+  pending: '待发送', sending: '发送中', sent: '已发送', review: '待核查', failed: '发送失败',
+}
+const wechatLabels: Record<string, string> = {
+  pending: '待同步', sending: '同步中', sent: '已同步', review: '待核查', disabled: '已停用', failed: '同步失败',
+}
+
+function runDetails(run: ScheduledTaskRun) {
+  const state = run.delivery_state
+  const details = []
+  if (run.target_date) details.push(`目标日 ${run.target_date}`)
+  if (run.recovery_of_id != null) details.push(`原记录 #${run.recovery_of_id}`)
+  if (run.queue_name) details.push(queueLabels[run.queue_name] || run.queue_name)
+  if (state && state !== 'finished' && state !== run.status) details.push(deliveryLabels[state] || state)
+  if (run.attempt_count != null) details.push(`已尝试 ${run.attempt_count} 次`)
+  if (run.next_attempt_at && state && ['pending', 'publishing', 'published', 'waiting'].includes(state)) {
+    details.push(`下次检查 ${run.next_attempt_at.slice(0, 19).replace('T', ' ')}`)
+  }
+  return details.join(' · ')
 }
 
 type SourceStrategyInfo = {
@@ -137,6 +172,8 @@ const loading = ref(false)
 const runsLoading = ref(false)
 const saving = ref(false)
 const actionLoading = ref(false)
+// The server may have committed the run even if the response was lost.
+const pendingRunKeys = reactive(new Map<number, string>())
 const manualEmotionSaving = ref(false)
 const error = ref('')
 const message = ref('')
@@ -528,19 +565,27 @@ async function toggleCurrentTask() {
   }
 }
 
-async function runCurrentTask() {
-  if (!currentTask.value || readOnlyCollection.value) return
+async function runCurrentTask(event?: MouseEvent) {
+  // A local request can finish before the second click of a double click.
+  if (!currentTask.value || readOnlyCollection.value || actionLoading.value || (event?.detail ?? 0) > 1) return
   actionLoading.value = true
   error.value = ''
   message.value = ''
   const task = currentTask.value
   try {
-    await runTaskNow(task.id)
+    const key = pendingRunKeys.get(task.id) ?? crypto.getRandomValues(new Uint32Array(4)).join('-')
+    pendingRunKeys.set(task.id, key)
+    const run = await runTaskNow(task.id, key)
+    pendingRunKeys.delete(task.id)
     if (selectedTaskId.value !== task.id) return
-    message.value = `任务已提交执行：${task.name}`
     await loadTasks(task.id)
+    if (selectedTaskId.value === task.id) message.value = `已收到手动请求，执行记录 #${run.id}`
   } catch (runError) {
+    const status = (runError as { response?: { status?: number } } | null)?.response?.status
+    if (status && status >= 400 && status < 500 && status !== 408) pendingRunKeys.delete(task.id)
+    if (selectedTaskId.value !== task.id) return
     error.value = extractErrorMessage(runError, '任务立即执行失败')
+    if (pendingRunKeys.has(task.id)) error.value += '。提交结果未知，请重试上次请求。'
   } finally {
     actionLoading.value = false
   }
@@ -868,8 +913,8 @@ onUnmounted(() => {
           <button v-if="currentTask && !isCreating && !currentTask.manual_only" class="btn" :disabled="actionLoading" @click="toggleCurrentTask()">
             {{ currentTask.enabled ? '停用任务' : '启用任务' }}
           </button>
-          <button v-if="currentTask && !isCreating" class="btn" :disabled="actionLoading" @click="runCurrentTask()">
-            立即执行
+          <button v-if="currentTask && !isCreating" class="btn" :disabled="actionLoading" @click="runCurrentTask">
+            {{ pendingRunKeys.has(currentTask.id) && !actionLoading ? '重试上次请求' : '立即执行' }}
           </button>
           <button v-if="currentTask && !isCreating" class="btn" :disabled="actionLoading" @click="removeCurrentTask()">
             删除任务
@@ -880,8 +925,9 @@ onUnmounted(() => {
           <div class="progress-section-head">
             <div class="progress-section-copy">
               <h3>最近执行记录</h3>
-              <p class="muted">查看任务完成状态、已保存结果、缺失项及失败原因。</p>
+              <p class="muted">每条记录显示原计划时间。目标日以创建记录时的参数为准。</p>
             </div>
+            <button class="btn" type="button" :disabled="runsLoading" @click="loadRuns(currentTask.id)">刷新记录</button>
           </div>
 
           <p v-if="runsLoading" class="muted">执行记录加载中...</p>
@@ -889,8 +935,21 @@ onUnmounted(() => {
             <article v-for="run in runs" :key="run.id" class="timeline-item">
               <div class="timeline-date">{{ run.scheduled_for?.slice(0, 16).replace('T', ' ') || '-' }}</div>
               <div class="timeline-body">
-                <h4>{{ run.trigger_type === 'manual' ? '手动执行' : '定时执行' }} / {{ formatRunStatus(run.status) }}</h4>
-                <p class="muted">{{ run.summary || run.error_message || '暂无摘要信息' }}</p>
+                <h4>
+                  #{{ run.id }} {{ triggerLabels[run.trigger_type] || run.trigger_type }} /
+                  <span :class="{ 'run-attention': ['failed', 'review', 'missed'].includes(run.status) }">{{ formatRunStatus(run.status) }}</span>
+                </h4>
+                <p class="run-details">{{ runDetails(run) }}</p>
+                <p v-if="run.mail_state || run.wechat_state" class="run-channels">
+                  <span v-if="run.mail_state" :class="{ 'run-attention': run.mail_state === 'review' }">
+                    邮件{{ mailLabels[run.mail_state] || run.mail_state }}
+                  </span>
+                  <span v-if="run.wechat_state" :class="{ 'run-attention': run.wechat_state === 'review' }">
+                    微信小程序{{ wechatLabels[run.wechat_state] || run.wechat_state }}
+                  </span>
+                </p>
+                <p v-if="run.summary || !run.error_message" class="muted">{{ run.summary || '暂无摘要信息' }}</p>
+                <p v-if="run.error_message && run.error_message !== run.summary" class="run-attention">{{ run.error_message }}</p>
               </div>
             </article>
           </div>
@@ -907,3 +966,25 @@ onUnmounted(() => {
     </section>
   </section>
 </template>
+
+<style scoped>
+.timeline-body {
+  overflow-wrap: anywhere;
+}
+.run-details, .run-channels {
+  font-size: 13px;
+  margin: 6px 0;
+  color: #475569;
+}
+.run-details:empty {
+  display: none;
+}
+.run-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.run-attention {
+  color: #a23f10;
+}
+</style>

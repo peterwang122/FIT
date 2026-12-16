@@ -32,11 +32,11 @@ class _FakeRedis:
         self.owner = owner
         return True
 
-    def get(self, _key):
-        return self.owner
-
-    def delete(self, key):
-        self.deleted.append(key)
+    def eval(self, script, key_count, key, token):
+        assert key_count == 1 and "redis.call('del'" in script
+        if self.owner == token:
+            self.deleted.append(key)
+            self.owner = None
 
 
 class _FakeResponse:

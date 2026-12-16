@@ -4,8 +4,9 @@ import type { CollectionCollectorKey } from '../utils/collectionOptions'
 export type { CollectionCollectorKey }
 
 export type ScheduledTaskType = 'collection' | 'notification'
-export type ScheduledTaskRunStatus = 'queued' | 'running' | 'success' | 'partial' | 'failed' | 'skipped'
-export type ScheduledTaskTriggerType = 'schedule' | 'manual'
+export type ScheduledTaskRunStatus = 'queued' | 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'missed' | 'review'
+export type ScheduledTaskTriggerType = 'schedule' | 'manual' | 'recovery' | 'missed'
+export type TaskDeliveryState = 'pending' | 'publishing' | 'published' | 'running' | 'waiting' | 'finished' | 'review'
 export type TaskMarketScope = 'cn_stock' | 'hk_index' | 'us_index'
 export type RootVisibleStrategyTypeFilter = QuantStrategyType | 'all'
 
@@ -50,6 +51,14 @@ export interface ScheduledTaskRun {
   status: ScheduledTaskRunStatus
   celery_task_id: string | null
   scheduled_for: string
+  target_date?: string | null
+  queue_name?: string | null
+  delivery_state?: TaskDeliveryState | null
+  attempt_count?: number | null
+  next_attempt_at?: string | null
+  recovery_of_id?: number | null
+  mail_state?: string | null
+  wechat_state?: string | null
   started_at: string | null
   finished_at: string | null
   summary: string

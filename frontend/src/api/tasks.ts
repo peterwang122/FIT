@@ -45,8 +45,10 @@ export async function toggleTask(taskId: number, enabled: boolean) {
   return data.data
 }
 
-export async function runTaskNow(taskId: number) {
-  const { data } = await http.post<ApiResponse<ScheduledTaskRun>>(`/tasks/${taskId}/run`)
+export async function runTaskNow(taskId: number, idempotencyKey: string) {
+  const { data } = await http.post<ApiResponse<ScheduledTaskRun>>(`/tasks/${taskId}/run`, null, {
+    headers: { 'Idempotency-Key': idempotencyKey },
+  })
   return data.data
 }
 

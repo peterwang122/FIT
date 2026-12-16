@@ -55,6 +55,14 @@ class ScheduledTaskRunResponse(BaseModel):
     summary: str = ""
     error_message: str = ""
     created_at: datetime | None = None
+    target_date: date | None = None
+    queue_name: str | None = None
+    delivery_state: str | None = None
+    attempt_count: int | None = None
+    next_attempt_at: datetime | None = None
+    recovery_of_id: int | None = None
+    mail_state: str | None = None
+    wechat_state: str | None = None
 
 
 class TaskDeliveryAnomaly(BaseModel):

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from app.services import wechat_miniapp_sync_service as module
 from app.services.wechat_miniapp_sync_service import WechatMiniappSyncService
-from app.tasks.scheduler import _should_sync_wechat_notification
+from app.services.scheduler_plan import should_sync_wechat_notification
 from app.workers.celery_app import celery_app
 
 
@@ -257,12 +257,12 @@ def test_daily_notification_sync_runs_only_after_successful_root_email(monkeypat
     task = SimpleNamespace(task_type="notification", name="每日通知")
     root = SimpleNamespace(role="root")
 
-    assert _should_sync_wechat_notification(result, task, root) is True
-    assert _should_sync_wechat_notification({**result, "status": "failed"}, task, root) is False
-    assert _should_sync_wechat_notification({**result, "trigger_type": "manual"}, task, root) is True
-    assert _should_sync_wechat_notification({**result, "trigger_type": "retry"}, task, root) is False
-    assert _should_sync_wechat_notification(result, task, SimpleNamespace(role="admin")) is False
-    assert _should_sync_wechat_notification(
+    assert should_sync_wechat_notification(result, task, root) is True
+    assert should_sync_wechat_notification({**result, "status": "failed"}, task, root) is False
+    assert should_sync_wechat_notification({**result, "trigger_type": "manual"}, task, root) is True
+    assert should_sync_wechat_notification({**result, "trigger_type": "retry"}, task, root) is False
+    assert should_sync_wechat_notification(result, task, SimpleNamespace(role="admin")) is False
+    assert should_sync_wechat_notification(
         result,
         SimpleNamespace(task_type="notification", name="其他通知"),
         root,

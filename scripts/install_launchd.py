@@ -16,6 +16,9 @@ NPM_CLI = Path("/Users/wanghequan/miniconda3/envs/FIT/lib/node_modules/npm/bin/n
 WAIT_FOR_TCP = REPO_ROOT / "scripts" / "wait_for_tcp.py"
 LAUNCH_AGENTS = Path.home() / "Library" / "LaunchAgents"
 
+sys.path.insert(0, str(BACKEND_ROOT))
+from app.workers.queues import WORKERS, worker_command  # noqa: E402
+
 
 def wait_for_tcp(endpoints: list[str], command: list[str]) -> list[str]:
     return [
@@ -38,43 +41,16 @@ SERVICES = {
         ),
         "cwd": BACKEND_ROOT,
     },
-    "worker": {
-        "label": "com.fit.worker",
-        "args": wait_for_tcp(
-            ["127.0.0.1:3306", "127.0.0.1:6379"],
-            [
-                str(PYTHON),
-                "-m",
-                "celery",
-                "-A",
-                "app.workers.celery_app",
-                "worker",
-                "--loglevel=info",
-                "--concurrency=4",
-                "--prefetch-multiplier=1",
-            ],
-        ),
-        "cwd": BACKEND_ROOT,
-    },
-    "wechat_worker": {
-        "label": "com.fit.wechat-worker",
-        "args": wait_for_tcp(
-            ["127.0.0.1:3306", "127.0.0.1:6379"],
-            [
-                str(PYTHON),
-                "-m",
-                "celery",
-                "-A",
-                "app.workers.celery_app",
-                "worker",
-                "--loglevel=info",
-                "--queues=wechat-miniapp",
-                "--hostname=wechat-miniapp@%h",
-                "--concurrency=1",
-                "--prefetch-multiplier=1",
-            ],
-        ),
-        "cwd": BACKEND_ROOT,
+    **{
+        name: {
+            "label": f"com.fit.{name.replace('_', '-')}",
+            "args": wait_for_tcp(
+                ["127.0.0.1:3306", "127.0.0.1:6379"],
+                worker_command(str(PYTHON), name),
+            ),
+            "cwd": BACKEND_ROOT,
+        }
+        for name in WORKERS
     },
     "beat": {
         "label": "com.fit.beat",
@@ -141,9 +117,17 @@ def main() -> int:
         action="store_true",
         help="Write plist files without reloading services.",
     )
-    parser.add_argument("services", nargs="*", choices=sorted(SERVICES), default=sorted(SERVICES))
+    parser.add_argument(
+        "services", nargs="*", metavar="SERVICE",
+        help="Services to install. With --write-only, omit for all. Choices: " + ", ".join(SERVICES),
+    )
     args = parser.parse_args()
-    for service_name in args.services:
+    if not args.services and not args.write_only:
+        parser.error("Select services to reload, or use --write-only to generate all plists.")
+    unknown = set(args.services).difference(SERVICES)
+    if unknown:
+        parser.error("Unknown services: " + ", ".join(sorted(unknown)))
+    for service_name in dict.fromkeys(args.services or SERVICES):
         plist_path = install(service_name, write_only=args.write_only)
         action = "wrote" if args.write_only else "installed"
         print(f"{action} {service_name}: {plist_path}")
