@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import CollectionQualityPanel from '../components/CollectionQualityPanel.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
   createTask,
   deleteTask,
+  fetchCollectionCatalog,
   fetchTaskRuns,
   fetchTasks,
   runTaskNow,
@@ -15,14 +17,16 @@ import {
 import { fetchQuantStrategies, fetchSymbols } from '../api/stocks'
 import { useAuthStore } from '../stores/auth'
 import {
-  COLLECTION_GROUPS,
+  editableOptions,
+  findCollection,
+  groupCollectionOptions,
   formatCollectionSchedule,
   formatTaskScheduleScope,
-  getCollectionOption,
 } from '../utils/collectionOptions'
 import type { QuantStrategyConfig } from '../types/quant'
 import type { StockSymbol } from '../types/stock'
 import type {
+  CollectionOption,
   ScheduledTask,
   ScheduledTaskRun,
   ScheduledTaskTriggerType,
@@ -109,8 +113,8 @@ function createDefaultDraft(taskType: ScheduledTaskType): TaskDraft {
     market_scope: 'cn_stock',
     schedule_time: '09:00',
     enabled: true,
-    collector_key: 'stock_hfq_single',
-    target_type: 'stock',
+    collector_key: '',
+    target_type: null,
     target_code: '',
     target_name: '',
     stock_code: '',
@@ -143,7 +147,7 @@ function currentShanghaiDate() {
 }
 
 function cloneTaskToDraft(task: ScheduledTask): TaskDraft {
-  const collectorKey = task.task_type === 'collection' ? task.collector_key ?? '' : 'stock_hfq_single'
+  const collectorKey = task.task_type === 'collection' ? task.collector_key ?? '' : ''
   return {
     name: task.name,
     task_type: task.task_type,
@@ -166,6 +170,11 @@ const route = useRoute()
 const router = useRouter()
 
 const tasks = ref<ScheduledTask[]>([])
+const catalog = ref<CollectionOption[]>([])
+const catalogError = ref(false)
+const collectionOptions = computed(() => authStore.isRoot ? editableOptions(catalog.value) : [])
+const collectionGroups = computed(() => groupCollectionOptions(collectionOptions.value))
+const stockOption = computed(() => collectionOptions.value.find(item => item.requires_target))
 const strategyOptions = ref<QuantStrategyConfig[]>([])
 const selectedTaskId = ref<number | null>(null)
 const runs = ref<ScheduledTaskRun[]>([])
@@ -200,7 +209,9 @@ const isCurrentDouyinEmotionTask = computed(
   () =>
     !isCreating.value &&
     currentTask.value?.task_type === 'collection' &&
-    currentTask.value.collector_key === 'douyin_coze_emotion_daily' &&
+    collectionOptions.value.some(option =>
+      option.collector_key === currentTask.value?.collector_key && option.manual_emotions,
+    ) &&
     authStore.isRoot,
 )
 const canSaveManualEmotion = computed(() => {
@@ -217,12 +228,19 @@ const canSaveManualEmotion = computed(() => {
     return Number.isFinite(value) && value >= 0 && value <= 100
   })
 })
-const canCreateCollection = computed(() => authStore.isRoot)
+const canCreateCollection = computed(() => collectionOptions.value.length > 0)
 const canCreateNotification = computed(() => authStore.isAuthenticated && !authStore.isGuest)
 const targetEmail = computed(() => authStore.user?.email ?? null)
 const currentCollectionTargetOption = computed(() =>
-  draft.task_type === 'collection' ? getCollectionOption(draft.collector_key) : undefined,
+  draft.task_type === 'collection'
+    ? collectionOptions.value.find(option => option.collector_key === draft.collector_key)
+    : undefined,
 )
+const manualOnly = computed(() => currentCollectionTargetOption.value?.schedule_kind === 'manual')
+const invalidPollTime = computed(() => {
+  const end = currentCollectionTargetOption.value?.poll_end_time
+  return !!end && draft.schedule_time >= end
+})
 const readOnlyCollection = computed(() => draft.task_type === 'collection' && !currentCollectionTargetOption.value)
 const deliveryAnomalyCount = computed(() =>
   tasks.value.reduce((count, task) => count + (task.delivery_anomaly?.count ?? 0), 0),
@@ -236,7 +254,7 @@ function deliveryWarning(task: ScheduledTask) {
 }
 
 const isSingleStockCollection = computed(
-  () => draft.task_type === 'collection' && currentCollectionTargetOption.value?.requiresTargetSelection,
+  () => draft.task_type === 'collection' && currentCollectionTargetOption.value?.requires_target,
 )
 const selectedCollectionTargetLabel = computed(() => {
   if (!draft.target_code.trim()) return ''
@@ -255,7 +273,7 @@ const canSave = computed(() => {
   if (!draft.name.trim() || !draft.schedule_time.trim()) return false
   if (draft.task_type === 'collection') {
     const option = currentCollectionTargetOption.value
-    return canCreateCollection.value && !!option && (!option.requiresTargetSelection || Boolean(draft.target_code.trim()))
+    return !invalidPollTime.value && !!option && (!option.requires_target || Boolean(draft.target_code.trim()))
   }
   return canCreateNotification.value && Boolean(targetEmail.value) && draft.strategy_ids.length > 0
 })
@@ -280,20 +298,20 @@ function clearCollectionTarget() {
 }
 
 function applyCollectionOptionDefaults(collectorKey: string) {
-  const option = getCollectionOption(collectorKey)
+  const option = collectionOptions.value.find(item => item.collector_key === collectorKey)
   if (!option) return
-  draft.collector_key = option.value
-  draft.market_scope = option.marketScope
-  draft.target_type = option.targetType
-  if (option.manualOnly) {
+  draft.collector_key = option.collector_key
+  draft.market_scope = option.market_scope
+  draft.target_type = option.target_type
+  if (option.schedule_kind === 'manual') {
     draft.enabled = false
   }
-  if (option.requiresTargetSelection) {
+  if (option.requires_target) {
     clearCollectionTarget()
     return
   }
-  draft.target_code = option.fixedTargetCode ?? ''
-  draft.target_name = option.fixedTargetName ?? ''
+  draft.target_code = option.fixed_target_code ?? ''
+  draft.target_name = option.fixed_target_name ?? ''
   draft.stock_code = ''
   resetCollectionPicker()
 }
@@ -301,7 +319,9 @@ function applyCollectionOptionDefaults(collectorKey: string) {
 function applyDraftTask(taskType: ScheduledTaskType) {
   if (taskType === 'collection') {
     draft.strategy_ids = []
-    applyCollectionOptionDefaults(draft.collector_key)
+    applyCollectionOptionDefaults(
+      draft.collector_key || stockOption.value?.collector_key || collectionOptions.value[0]?.collector_key,
+    )
     return
   }
   clearCollectionTarget()
@@ -309,19 +329,18 @@ function applyDraftTask(taskType: ScheduledTaskType) {
 }
 
 function toPayload(): TaskPayload {
-  const manualOnly = draft.task_type === 'collection' && currentCollectionTargetOption.value?.manualOnly
   return {
     name: draft.name.trim(),
     task_type: draft.task_type,
     market_scope: draft.market_scope,
     schedule_time: draft.schedule_time,
-    enabled: manualOnly ? false : draft.enabled,
-    collector_key: currentCollectionTargetOption.value?.value ?? null,
+    enabled: manualOnly.value ? false : draft.enabled,
+    collector_key: currentCollectionTargetOption.value?.collector_key ?? null,
     target_type: draft.task_type === 'collection' ? draft.target_type : null,
     target_code: draft.task_type === 'collection' ? draft.target_code.trim() || null : null,
     target_name: draft.task_type === 'collection' ? draft.target_name.trim() || null : null,
     stock_code:
-      draft.task_type === 'collection' && currentCollectionTargetOption.value?.requiresTargetSelection
+      draft.task_type === 'collection' && currentCollectionTargetOption.value?.requires_target
         ? draft.stock_code.trim() || null
         : null,
     strategy_ids: draft.task_type === 'notification' ? draft.strategy_ids : [],
@@ -425,6 +444,22 @@ async function loadTasks(preferredTaskId?: number | null, preserveCreateState = 
   }
 }
 
+async function loadCollectionCatalog() {
+  try {
+    const items = await fetchCollectionCatalog()
+    if (!Array.isArray(items) || !items.length || items.some(item => !item?.collector_key)) {
+      throw new Error('Invalid collector catalog')
+    }
+    catalog.value = items
+    catalogError.value = false
+  } catch {
+    // API rollback or network failure must not prevent notification management
+    // or let a missing key silently fall back to a different collector.
+    catalog.value = []
+    catalogError.value = true
+  }
+}
+
 async function loadStrategyOptions() {
   if (!canCreateNotification.value) {
     strategyOptions.value = []
@@ -499,7 +534,7 @@ function handleCollectionBlur() {
 async function applyRoutePrefill() {
   const taskType = typeof route.query.task_type === 'string' ? route.query.task_type : ''
   const stockCode = typeof route.query.stock_code === 'string' ? route.query.stock_code.trim() : ''
-  if (taskType !== 'collection' || !stockCode || !canCreateCollection.value) {
+  if (taskType !== 'collection' || !stockCode || !stockOption.value) {
     return false
   }
 
@@ -654,7 +689,7 @@ onMounted(async () => {
   await authStore.ensureInitialized()
   if (!authStore.isAuthenticated) return
   if (!authStore.isGuest) {
-    await loadStrategyOptions()
+    await Promise.all([loadCollectionCatalog(), loadStrategyOptions()])
   }
   const hasPrefill = await applyRoutePrefill()
   await loadTasks(null, hasPrefill)
@@ -671,6 +706,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <CollectionQualityPanel v-if="authStore.isRoot" />
   <section class="tasks-grid">
     <section class="card task-list-card">
       <div class="progress-section-head">
@@ -689,6 +725,9 @@ onUnmounted(() => {
       <p v-if="error" class="banner-error">{{ error }}</p>
       <p v-else-if="message" class="banner-success">{{ message }}</p>
 
+      <p v-if="catalogError" class="banner-error" role="status">
+        采集目录暂不可用，已有采集任务仅供查看。请稍后刷新页面重试。
+      </p>
       <p v-if="deliveryAnomalyCount" class="banner-error" role="status">
         共 {{ deliveryAnomalyCount }} 条记录疑似投递异常，请核对下方标记的任务及执行记录。
       </p>
@@ -708,7 +747,7 @@ onUnmounted(() => {
             {{ item.manual_only ? '仅手动' : item.schedule_time }}
           </span>
           <span v-if="item.task_type === 'collection'">
-            {{ formatTaskScheduleScope(item) }}
+            {{ formatTaskScheduleScope(item, catalog) }}
             <template v-if="item.target_code && item.target_name"> / {{ item.target_code }} / {{ item.target_name }}</template>
           </span>
           <span v-else>{{ item.strategy_names.length }} 条策略 / {{ item.target_email || '未设置邮箱' }}</span>
@@ -730,7 +769,7 @@ onUnmounted(() => {
             <p v-if="!readOnlyCollection" class="muted">
               <template v-if="draft.task_type === 'collection'">
                 {{
-                  currentCollectionTargetOption?.manualOnly
+                  manualOnly
                     ? '这条采集任务只支持手动“立即执行”，不会进入自动调度。'
                     : '采集任务按下方调度规则自动运行。手动“立即执行”不受休市日跳过规则影响。'
                 }}
@@ -750,8 +789,8 @@ onUnmounted(() => {
         </p>
         <div v-if="readOnlyCollection && currentTask" class="task-form-section">
           <strong>{{ currentTask.collection_label || '采集任务' }}（{{ draft.collector_key || '未提供采集键' }}）</strong>
-          <p class="muted">{{ draft.collector_key === 'csi_tech_concentration_daily' ? '旧版兼容任务' : '当前版本无法识别这项采集' }}，仅供查看。</p>
-          <p>{{ formatTaskScheduleScope(currentTask) }} / {{ currentTask.schedule_time }}</p>
+          <p class="muted">{{ findCollection(catalog, draft.collector_key) ? '当前采集不开放编辑' : '当前版本无法识别这项采集' }}，仅供查看。</p>
+          <p>{{ formatTaskScheduleScope(currentTask, catalog) }} / {{ currentTask.schedule_time }}</p>
           <p v-if="draft.target_code">{{ draft.target_code }} {{ draft.target_name }}</p>
         </div>
         <div v-else class="quant-strategy-form">
@@ -772,13 +811,13 @@ onUnmounted(() => {
           </label>
           <label class="quant-field">
             <span class="quant-field-label">执行时间</span>
-            <input v-model="draft.schedule_time" class="input" type="time" :disabled="currentCollectionTargetOption?.manualOnly" />
+            <input v-model="draft.schedule_time" class="input" type="time" :disabled="manualOnly" />
           </label>
           <label class="quant-field">
             <span class="quant-field-label">启用状态</span>
-            <select v-model="draft.enabled" class="input" :disabled="currentCollectionTargetOption?.manualOnly">
+            <select v-model="draft.enabled" class="input" :disabled="manualOnly">
               <option :value="true">启用</option>
-              <option :value="false">{{ currentCollectionTargetOption?.manualOnly ? '仅手动' : '停用' }}</option>
+              <option :value="false">{{ manualOnly ? '仅手动' : '停用' }}</option>
             </select>
           </label>
         </div>
@@ -831,8 +870,8 @@ onUnmounted(() => {
           <label class="quant-field">
             <span class="quant-field-label">采集对象</span>
             <select v-model="draft.collector_key" class="input" @change="applyCollectionOptionDefaults(draft.collector_key)">
-              <optgroup v-for="group in COLLECTION_GROUPS" :key="group.group" :label="group.group">
-                <option v-for="option in group.options" :key="option.value" :value="option.value">
+              <optgroup v-for="group in collectionGroups" :key="group.group" :label="group.group">
+                <option v-for="option in group.options" :key="option.collector_key" :value="option.collector_key">
                   {{ option.label }}
                 </option>
               </optgroup>
@@ -841,7 +880,15 @@ onUnmounted(() => {
 
           <p class="muted task-collection-hint">{{ currentCollectionTargetOption.description }}</p>
           <p class="muted">
-            调度规则为{{ formatCollectionSchedule(draft.collector_key) }}
+            调度规则为{{ formatCollectionSchedule(currentCollectionTargetOption) }}
+            <template v-if="currentCollectionTargetOption.poll_end_time">
+              · {{ currentCollectionTargetOption.poll_inside_run ? '同一执行记录内' : '按计划' }}每
+              {{ currentCollectionTargetOption.poll_interval_minutes }} 分钟检查一次，最晚至
+              {{ currentCollectionTargetOption.poll_end_time }}
+            </template>
+          </p>
+          <p v-if="invalidPollTime" class="banner-error" role="alert">
+            执行时间必须早于轮询结束时间 {{ currentCollectionTargetOption.poll_end_time }}。
           </p>
 
           <template v-if="isSingleStockCollection">
@@ -884,7 +931,7 @@ onUnmounted(() => {
           <template v-else>
             <div class="task-stock-pill">
               <strong>{{ currentCollectionTargetOption.label }}</strong>
-              <span>{{ currentCollectionTargetOption.fixedTargetName || '无需选择具体标的，按接口定义执行整批采集。' }}</span>
+              <span>{{ currentCollectionTargetOption.fixed_target_name || '无需选择具体标的，按接口定义执行整批采集。' }}</span>
             </div>
           </template>
         </div>

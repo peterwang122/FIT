@@ -7,6 +7,7 @@ from app.api.router import api_router
 from app.core.config import settings
 from app.core.security import hash_password
 from app.db.session import SessionLocal, engine
+from app.models.collection_quality_check import CollectionQualityCheck
 from app.models.collection_task_request import CollectionTaskRequest
 from app.models.collection_task_request_link import CollectionTaskRequestLink
 from app.models.progress_board import ProgressBoard
@@ -51,6 +52,7 @@ def ensure_runtime_tables() -> None:
     QuantStrategyConfig.__table__.create(bind=engine, checkfirst=True)
     ScheduledTask.__table__.create(bind=engine, checkfirst=True)
     ScheduledTaskRun.__table__.create(bind=engine, checkfirst=True)
+    CollectionQualityCheck.__table__.create(bind=engine, checkfirst=True)
     UserNotification.__table__.create(bind=engine, checkfirst=True)
     CollectionTaskRequest.__table__.create(bind=engine, checkfirst=True)
     CollectionTaskRequestLink.__table__.create(bind=engine, checkfirst=True)

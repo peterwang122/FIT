@@ -1880,6 +1880,9 @@ class TaskService:
             {**payload, "market_scope": payload.get("market_scope", DEFAULT_MARKET_SCOPE)},
             current_user,
         )
+        from app.services.collection_catalog import validate_collection_write
+
+        validate_collection_write({**payload, "collector_key": config_json.get("collector_key")})
         manual_only = bool(config_json.get("manual_only"))
         item = ScheduledTask(
             owner_user_id=current_user.id,
@@ -1933,6 +1936,10 @@ class TaskService:
             },
             current_user,
         )
+        from app.services.collection_catalog import validate_collection_write
+
+        validate_collection_write({"task_type": item.task_type, "collector_key": config_json.get("collector_key"),
+                                   "schedule_time": item.schedule_time})
         item.market_scope = market_scope
         item.config_json = config_json
         item.enabled = False if bool(config_json.get("manual_only")) else bool(payload.get("enabled", item.enabled))
@@ -2972,6 +2979,10 @@ class TaskService:
                 f"实际 {upstream_task_name}。请检查采集端服务是否已重启并加载最新路由。"
             )
         result_value = upstream_payload.get("result") if isinstance(upstream_payload, dict) else None
+        if collector_key == "option_minute_daily" and isinstance(result_value, dict):
+            backfill = result_value.get("recent_backfill")
+            if isinstance(backfill, dict):
+                self._upstream_partial = str(backfill.get("status") or "").strip().upper() == "PARTIAL"
         result_status = (
             str(result_value.get("status") or "").strip().upper()
             if isinstance(result_value, dict)
@@ -3320,6 +3331,7 @@ class TaskService:
         status, summary, error = "success", "", ""
         retry = failure = None
         source_pending = False
+        self._upstream_partial = False
         try:
             with heartbeat(self, run_id, token) if token else nullcontext():
                 if trigger == "recovery":
@@ -3391,6 +3403,11 @@ class TaskService:
                                  finished_at=None if retry else now)
             if retry:
                 raise retry
+        if token and not retry and target_date and task.task_type == "collection":
+            from app.services.collection_quality import PILOTS, observe_terminal
+
+            if (task.config_json or {}).get("collector_key") in PILOTS:
+                observe_terminal(self.db.get_bind(), run_id, self._upstream_partial)
         if failure:
             raise failure
         self.db.refresh(run)

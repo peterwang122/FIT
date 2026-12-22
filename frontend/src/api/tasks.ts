@@ -1,5 +1,6 @@
 import { http } from './client'
 import type {
+  CollectionOption,
   ManualDouyinEmotionPayload,
   ManualDouyinEmotionResult,
   RootVisibleStrategy,
@@ -13,6 +14,11 @@ interface ApiResponse<T> {
   code: number
   message: string
   data: T
+}
+
+export async function fetchCollectionCatalog() {
+  const { data } = await http.get<ApiResponse<CollectionOption[]>>('/tasks/catalog')
+  return data.data
 }
 
 export async function fetchTasks() {

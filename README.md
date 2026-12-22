@@ -205,6 +205,8 @@ python scripts/dev.py frontend
 
 ## 8. 任务中心说明
 
+管理员可在任务管理中打开[采集质量中心](docs/COLLECTION_QUALITY.md)，查看期权分钟与 SHIBOR 的目标日、实际数据、缺失合约和复核记录。采集选项与轮询规则由服务端目录提供。
+
 任务中心目前包含：
 
 - `任务管理`

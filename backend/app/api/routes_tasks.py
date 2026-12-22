@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Annotated, Any
 
 import httpx
@@ -21,6 +22,9 @@ from app.schemas.task import (
     TaskUpdatePayload,
 )
 from app.services.task_service import TaskService
+from app.schemas.quality import QualityCheck, QualityHistory
+from app.services import collection_quality
+from app.services.collection_catalog import collection_catalog, validate_collection_write
 from app.services.scheduler_delivery import publish_due
 from app.tasks.scheduler import publish_run
 
@@ -35,6 +39,14 @@ def _handle_task_exception(exc: Exception) -> None:
     if isinstance(exc, ValueError):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     raise exc
+
+
+def _check_writable(service: TaskService, task_id: int, user: User) -> None:
+    item = service._get_owned_task(task_id, user.id)
+    if item.task_type == "collection":
+        service._assert_create_permission(item.task_type, user)
+        service._require_supported_collector(item)
+        validate_collection_write({"task_type": item.task_type, "collector_key": service._task_collector_key(item)})
 
 
 def _rewrite_flower_html(content: str) -> str:
@@ -122,6 +134,39 @@ def list_root_visible_strategies(
     return ApiResponse(data=[RootVisibleStrategyResponse.model_validate(item) for item in items])
 
 
+@router.get("/catalog", response_model=ApiResponse[list[dict]])
+def catalog(_: User = Depends(get_current_user)):
+    return ApiResponse(data=collection_catalog())
+
+
+@router.get("/quality", response_model=ApiResponse[QualityHistory])
+def quality_history(
+    target_date: date | None = None,
+    before_id: int | None = Query(None, ge=1),
+    limit: int = Query(20, ge=1, le=50),
+    db: Session = Depends(get_db), current_user: User = Depends(require_root_user),
+):
+    return ApiResponse(data=collection_quality.history(
+        db, current_user.id, limit=limit, target_date=target_date, before_id=before_id,
+    ))
+
+
+@router.get("/quality/{check_id}", response_model=ApiResponse[QualityCheck])
+def quality_detail(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_root_user)):
+    try:
+        return ApiResponse(data=collection_quality.detail(db, current_user.id, check_id))
+    except LookupError as exc:
+        _handle_task_exception(exc)
+
+
+@router.post("/quality/{check_id}/recheck", response_model=ApiResponse[QualityCheck])
+def quality_recheck(check_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_root_user)):
+    try:
+        return ApiResponse(data=collection_quality.detail(db, current_user.id, check_id, recheck=True))
+    except (ValueError, LookupError) as exc:
+        _handle_task_exception(exc)
+
+
 @router.get("/{task_id}", response_model=ApiResponse[ScheduledTaskResponse])
 def get_task(task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     service = TaskService(db)
@@ -155,6 +200,7 @@ def update_task(
 ):
     service = TaskService(db)
     try:
+        _check_writable(service, task_id, current_user)
         item = service.update_task(task_id, payload.model_dump(), current_user)
     except Exception as exc:  # noqa: BLE001
         _handle_task_exception(exc)
@@ -165,6 +211,7 @@ def update_task(
 def delete_task(task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     service = TaskService(db)
     try:
+        _check_writable(service, task_id, current_user)
         service.delete_task(task_id, current_user.id)
     except Exception as exc:  # noqa: BLE001
         _handle_task_exception(exc)
@@ -180,6 +227,7 @@ def toggle_task(
 ):
     service = TaskService(db)
     try:
+        _check_writable(service, task_id, current_user)
         item = service.toggle_task(task_id, payload.enabled, current_user)
     except Exception as exc:  # noqa: BLE001
         _handle_task_exception(exc)
@@ -193,6 +241,7 @@ def run_task_now(
 ):
     service = TaskService(db)
     try:
+        _check_writable(service, task_id, current_user)
         item = service.create_manual_run(task_id, current_user.id, idempotency_key)
         publish_due(service, publish_run, only=item["id"])
         item = service._serialize_run(db.get(ScheduledTaskRun, item["id"]))
@@ -210,6 +259,7 @@ def save_manual_douyin_emotions(
 ):
     service = TaskService(db)
     try:
+        _check_writable(service, task_id, current_user)
         item = service.save_manual_douyin_emotions(
             task_id=task_id,
             owner_user_id=current_user.id,

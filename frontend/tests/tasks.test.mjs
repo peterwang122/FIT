@@ -4,15 +4,43 @@ import { nextTick } from 'vue'
 import { loadModule, viewSetup } from './viewHarness.mjs'
 
 const options = loadModule('utils/collectionOptions.ts')()
+const option = (collector_key, fields = {}) => ({
+  collector_key, label: collector_key, description: '测试说明', group: '采集任务', aliases: [],
+  market_scope: 'cn_stock', target_type: null, requires_target: false, creatable: true,
+  schedule_kind: 'trading_day', ...fields,
+})
+
+// A small API sample includes every editor shape and an unfamiliar public key.
+const catalog = [
+  option('stock_daily'),
+  option('stock_hfq_single', { requires_target: true, target_type: 'stock' }),
+  option('market_regime_daily'),
+  option('index_hk_daily', { market_scope: 'hk_index', target_type: 'index', fixed_target_code: 'ALL_HK_INDEX' }),
+  option('index_us_daily', { market_scope: 'us_index', target_type: 'index', fixed_target_code: 'ALL_US_INDEX' }),
+  ...['forex_daily', 'forex_intraday', 'usd_index_daily', 'usd_index_intraday'].map(key =>
+    option(key, { market_scope: 'us_index', schedule_kind: 'weekday' })),
+  option('cn_macro_cycle_daily', { schedule_kind: 'calendar' }),
+  option('douyin_coze_emotion_daily', {
+    schedule_kind: 'calendar', manual_emotions: true,
+    poll_end_time: '21:00', poll_interval_minutes: 1, poll_inside_run: true,
+  }),
+  option('excel_emotion_import', { schedule_kind: 'manual' }),
+  option('csi_tech_concentration_daily', { creatable: false }),
+  option('new_composite', { aliases: ['old_composite'] }),
+]
+
 const tasksView = viewSetup('views/TasksManageView.vue', { render: true })
 function setup(t, api = {}, query = {}) {
-  return tasksView(t, {
+  const view = tasksView(t, {
     '../api/stocks': {},
     '../api/tasks': { fetchTaskRuns: async () => [], ...api },
+    '../components/CollectionQualityPanel.vue': { default: { ssrRender() {} } },
     '../stores/auth': { useAuthStore: () => ({ isRoot: true, isAuthenticated: true }) },
     '../utils/collectionOptions': options,
     'vue-router': { useRoute: () => ({ query }), useRouter: () => ({ replace() {} }) },
   })
+  view.state.catalog = catalog
+  return view
 }
 
 const task = (collector_key, fields = {}) => ({
@@ -22,25 +50,76 @@ const task = (collector_key, fields = {}) => ({
 
 test('all editable collectors preserve keys and targets, including saved single-stock tasks', async t => {
   const { state } = setup(t)
-  const all = options.COLLECTION_GROUPS.flatMap(group => group.options)
-  assert.equal(all.length, 46)
-  assert.equal(new Set(all.map(option => option.value)).size, 46)
+  const all = state.collectionGroups.flatMap(group => group.options)
+  assert.equal(all.length, catalog.length - 1)
+  assert.equal(new Set(all.map(option => option.collector_key)).size, all.length)
   for (const option of all) {
-    const code = option.requiresTargetSelection ? '000001' : option.fixedTargetCode ?? null
-    state.tasks = [task(option.value, {
-      target_type: option.targetType, target_code: code, target_name: code ? '原名称' : null,
-      market_scope: option.marketScope, manual_only: !!option.manualOnly,
+    const code = option.requires_target ? '000001' : option.fixed_target_code ?? null
+    state.tasks = [task(option.collector_key, {
+      target_type: option.target_type, target_code: code, target_name: code ? '原名称' : null,
+      market_scope: option.market_scope, manual_only: option.schedule_kind === 'manual',
     })]
     await state.selectTask(1)
     await nextTick()
-    assert.equal(state.canSave, true, option.value)
+    assert.equal(state.canSave, true, option.collector_key)
     const payload = state.toPayload()
-    assert.equal(payload.collector_key, option.value)
+    assert.equal(payload.collector_key, option.collector_key)
     assert.equal(payload.target_code, code)
     assert.equal(payload.target_name, code ? '原名称' : null)
-    assert.equal(payload.stock_code, option.requiresTargetSelection ? code : null)
-    assert.equal(payload.enabled, !option.manualOnly)
+    assert.equal(payload.stock_code, option.requires_target ? code : null)
+    assert.equal(payload.enabled, option.schedule_kind !== 'manual')
   }
+})
+
+test('a new catalog key is selectable but its aliases and unsupported pickers remain read-only', async t => {
+  const api = loadModule('api/tasks.ts')({
+    './client': { http: { get: async url => {
+      assert.equal(url, '/tasks/catalog')
+      return { data: { data: [
+        option('new_key', { aliases: ['older_key'], label: '新采集', schedule_kind: 'weekday' }),
+        option('unsupported', { target_type: 'future', requires_target: true }),
+      ] } }
+    } } },
+  })
+  const { state, html } = setup(t, api)
+  await state.loadCollectionCatalog()
+  state.resetForCreate('collection')
+  assert.equal(state.toPayload().collector_key, 'new_key')
+  assert.match(html(), /新采集/)
+  for (const key of ['older_key', 'unsupported']) {
+    state.tasks = [task(key)]
+    await state.selectTask(1)
+    assert.equal(state.readOnlyCollection, true)
+    assert.equal(state.canSave, false)
+    assert.equal(state.draft.collector_key, key)
+    if (key === 'older_key') assert.match(html(), /周一至周五/)
+  }
+})
+
+test('a missing catalog leaves notifications available and preserves the requested stock deep link', async t => {
+  const query = { task_type: 'collection', stock_code: '000001' }
+  const { state, html } = setup(t, { fetchCollectionCatalog: async () => { throw new Error('offline') } }, query)
+  await state.loadCollectionCatalog()
+  assert.equal(await state.applyRoutePrefill(), false)
+  assert.equal(query.stock_code, '000001')
+  state.tasks = [task('stock_hfq_single', { target_code: '000001' })]
+  await state.selectTask(1)
+  assert.match(html(), /目录暂不可用/)
+  assert.match(html(), /000001/)
+  assert.equal(state.canCreateCollection, false)
+  assert.equal(state.readOnlyCollection, true)
+  assert.equal(state.canCreateNotification, true)
+})
+
+test('polling metadata drives the time limit and rendering', async t => {
+  const { state, html } = setup(t)
+  state.tasks = [task('douyin_coze_emotion_daily', { schedule_time: '21:00' })]
+  await state.selectTask(1)
+  assert.equal(state.canSave, false)
+  assert.match(html(), /执行时间必须早于轮询结束时间 21:00/)
+  assert.match(html(), /同一执行记录内每\s*1 分钟/)
+  state.draft.schedule_time = '20:59'
+  assert.equal(state.canSave, true)
 })
 
 test('route prefill keeps the selected stock until an explicit change', async t => {
@@ -81,7 +160,7 @@ test('detail and list distinguish weekly, calendar, market and manual schedules'
   ]) {
     state.tasks = [task(key)]
     await state.selectTask(1)
-    assert.equal(options.formatTaskScheduleScope(state.currentTask), label)
+    assert.equal(options.formatTaskScheduleScope(state.currentTask, state.catalog), label)
     assert.ok(html().includes('调度规则为' + label), key)
   }
 })

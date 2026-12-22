@@ -37,3 +37,11 @@ def dispatch_due_scheduled_tasks():
 def execute_scheduled_task_run(self, run_id: int):
     with SessionLocal() as db:
         return TaskService(db).execute_run(run_id, message_id=self.request.id)
+
+
+@celery_app.task(name="tasks.audit_collection_quality", ignore_result=True)
+def audit_collection_quality():
+    from app.services.collection_quality import catch_up
+
+    with SessionLocal() as db:
+        catch_up(db)

@@ -1,7 +1,4 @@
 import type { QuantStrategyType } from './quant'
-import type { CollectionCollectorKey } from '../utils/collectionOptions'
-
-export type { CollectionCollectorKey }
 
 export type ScheduledTaskType = 'collection' | 'notification'
 export type ScheduledTaskRunStatus = 'queued' | 'running' | 'success' | 'partial' | 'failed' | 'skipped' | 'missed' | 'review'
@@ -9,6 +6,25 @@ export type ScheduledTaskTriggerType = 'schedule' | 'manual' | 'recovery' | 'mis
 export type TaskDeliveryState = 'pending' | 'publishing' | 'published' | 'running' | 'waiting' | 'finished' | 'review'
 export type TaskMarketScope = 'cn_stock' | 'hk_index' | 'us_index'
 export type RootVisibleStrategyTypeFilter = QuantStrategyType | 'all'
+
+export interface CollectionOption {
+  collector_key: string
+  aliases: string[]
+  label: string
+  description: string
+  group: string
+  creatable: boolean
+  market_scope: TaskMarketScope
+  target_type: 'stock' | 'index' | null
+  requires_target: boolean
+  fixed_target_code: string | null
+  fixed_target_name: string | null
+  schedule_kind: 'manual' | 'calendar' | 'weekday' | 'trading_day'
+  poll_end_time: string | null
+  poll_interval_minutes: number | null
+  poll_inside_run: boolean
+  manual_emotions: boolean
+}
 
 export interface ScheduledTask {
   id: number
@@ -72,7 +88,7 @@ export interface TaskPayload {
   market_scope?: TaskMarketScope
   schedule_time: string
   enabled: boolean
-  collector_key?: CollectionCollectorKey | null
+  collector_key?: string | null
   target_type?: 'stock' | 'index' | null
   target_code?: string | null
   target_name?: string | null

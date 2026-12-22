@@ -312,6 +312,7 @@ class Settings(BaseSettings):
     stock_temp_daily_task_max_retries: int = 3
     option_minute_daily_service_timeout_seconds: int = 23400
 
+    collection_quality_enabled: bool = True
     task_idempotency_ttl_seconds: int = 3600
     collector_dedupe_lock_ttl_seconds: int = 120
 

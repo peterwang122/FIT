@@ -4,7 +4,7 @@ from celery import Celery
 from celery.schedules import crontab
 
 from app.core.config import settings
-from app.workers.queues import COLLECTIONS_QUEUE, DEFAULT_QUEUE, SCHEDULER_QUEUE, WECHAT_QUEUE
+from app.workers.queues import COLLECTIONS_QUEUE, DEFAULT_QUEUE, RECOVERY_QUEUE, SCHEDULER_QUEUE, WECHAT_QUEUE
 
 celery_app = Celery(
     "fit-worker",
@@ -28,6 +28,7 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_routes={
         # execute_scheduled_task_run gets its queue from the stored task at publish time.
+        "tasks.audit_collection_quality": {"queue": RECOVERY_QUEUE},
         "tasks.dispatch_due_scheduled_tasks": {"queue": SCHEDULER_QUEUE},
         "tasks.collect_stock_data": {"queue": COLLECTIONS_QUEUE},
         "tasks.collect_stock_hfq_data": {"queue": COLLECTIONS_QUEUE},
@@ -46,6 +47,11 @@ celery_app.conf.update(
         "app.tasks.wechat_miniapp",
     ),
     beat_schedule={
+        "review-collection-quality": {
+            "task": "tasks.audit_collection_quality",
+            "schedule": crontab(minute="4,14,24,34,44,54"),
+            "options": {"queue": RECOVERY_QUEUE, "expires": 540},
+        },
         "process-wechat-manual-notification-requests": {
             # Poll only for user requests; no calculation/upload when idle.
             "task": "tasks.process_wechat_manual_notification_sync",
