@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
+from app.quant.indicators import calc_rsi, calc_wr
+
 from app.services.bear_swing_features import number, prior_percentile
 
 VERSION = "csi500-swing-features-v3"
@@ -185,15 +187,14 @@ class Builder:
             self.columns[feature_key] = values
 
     def price_features(self):
-        from app.services.quant_service import _calc_rsi, _calc_wr
         f = self.frame
         dates = f.index
         def add(key, label, values, family="price", unit="%"):
             self.add(key, label, family, "index_daily_data:sh000905", [
                 {"source_date": d, "available_at": d + "T15:15:00+08:00", "value": v}
                 for d, v in zip(dates, values)], unit=unit, publication="A-share closing quote, same session", transform=False, max_age_days=0)
-        add("rsi14", "中证500 RSI14", _calc_rsi(f.close.tolist(), 14))
-        add("wr14", "中证500 WR14", _calc_wr(f.to_dict("records"), 14))
+        add("rsi14", "中证500 RSI14", calc_rsi(f.close.tolist(), 14))
+        add("wr14", "中证500 WR14", calc_wr(f.to_dict("records"), 14))
         for n in (1, 3, 5, 10, 20, 60):
             add(f"return-{n}d", f"中证500 {n}D涨跌幅", f.close.pct_change(n, fill_method=None) * 100)
         for n in (20, 60, 120):

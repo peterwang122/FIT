@@ -12,6 +12,8 @@ from math import isfinite
 import pandas as pd
 from sqlalchemy import text
 
+from app.quant.indicators import calc_rsi, calc_wr
+
 VERSION = "csi1000-bear-features-v1"
 PREFIX = "bear-"
 # Only selected factors are public. Candidate-only features remain research data.
@@ -81,14 +83,13 @@ def available_values(dates, observations, max_age_days=7):
 
 def build_features(candles, dashboard, bank_rows=(), global_rows=()):
     """All prices must be unadjusted index OHLC, sorted in actual trading order."""
-    from app.services.quant_service import _calc_wr, _calc_rsi
     candles = sorted(candles, key=lambda c: str(c["trade_date"]))
     dates = [str(c["trade_date"])[:10] for c in candles]
     frame = pd.DataFrame([{k: number(c[k]) for k in ("open", "high", "low", "close")} for c in candles],
                          columns=["open", "high", "low", "close"], index=dates, dtype=float)
     close = frame.close
-    frame["wr"] = _calc_wr(frame.to_dict("records"), 14)
-    frame["rsi"] = _calc_rsi(close.tolist(), 14)
+    frame["wr"] = calc_wr(frame.to_dict("records"), 14)
+    frame["rsi"] = calc_rsi(close.tolist(), 14)
     frame["bear-momentum20-pct"] = prior_percentile(close.pct_change(20, fill_method=None))
     high60, low60 = frame.high.rolling(60).max(), frame.low.rolling(60).min()
     position = (close - low60) / (high60 - low60).replace(0, float("nan")) * 100

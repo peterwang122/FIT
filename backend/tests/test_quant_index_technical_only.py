@@ -68,7 +68,10 @@ def test_star_50_dashboard_includes_collected_qvix(monkeypatch):
     service = _service()
     service.stock_service = FakeStockService()
     service._resolve_index_option = lambda *_args: {"code": "sh000688", "name": "科创50"}
-    service._load_precomputed_index_indicator_rows = lambda *_args: []
+    def indicators(name, *, start_date, end_date):
+        assert (name, start_date, end_date) == ("科创50", date(2026, 7, 3), None)
+        return []
+    service._load_precomputed_index_indicator_rows = indicators
     monkeypatch.setattr(quant_service_module.redis_client, "get", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(quant_service_module.redis_client, "set", lambda *_args, **_kwargs: True)
 
@@ -109,7 +112,7 @@ def test_star_50_dashboard_includes_margin_trading_history(monkeypatch):
     service = _service()
     service.stock_service = FakeStockService()
     service._resolve_index_option = lambda *_args: {"code": "sh000688", "name": "科创50"}
-    service._load_precomputed_index_indicator_rows = lambda *_args: [
+    service._load_precomputed_index_indicator_rows = lambda *_args, **_kwargs: [
         {
             "trade_date": date(2026, 8, 13),
             "margin_financing_balance": 123_000_000_000,

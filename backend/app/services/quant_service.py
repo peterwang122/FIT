@@ -4,18 +4,48 @@ from hashlib import sha1
 from bisect import bisect_right
 from collections import defaultdict
 from datetime import date, timedelta
-from math import ceil, isfinite, sqrt
+from math import isfinite
 
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.market import dashboard
+from app.quant import equity, indicators, rules, scan
+from app.quant.indicators import (
+    calc_ema as _calc_ema,
+    calc_kdj as _calc_kdj,
+    calc_ma_bias as _calc_ma_bias,
+    calc_macd as _calc_macd,
+    calc_rsi as _calc_rsi,
+    calc_sma as _calc_sma,
+    calc_sma_nullable as _calc_sma_nullable,
+    calc_std as _calc_std,
+    calc_wr as _calc_wr,
+    normalize_ma_periods as _normalize_ma_periods,
+)
+from app.quant.rules import (
+    SEQUENCE_STRATEGY_MARKET_MACRO_SERIES_KEYS,
+    SEQUENCE_STRATEGY_MA_BIAS_SERIES_KEYS,
+    SEQUENCE_STRATEGY_NEW_HIGH_SERIES_KEYS,
+    SEQUENCE_STRATEGY_OPERATORS,
+    SEQUENCE_STRATEGY_SERIES_KEYS,
+)
+from app.quant.values import (
+    date_text as _date_text,
+    finite_float as _finite_float,
+    normalize_ratio as _normalize_ratio,
+    optional_int as _optional_int,
+    positive_reciprocal as _positive_reciprocal,
+    sort_candles as _sort_candles,
+    to_float as _to_float,
+)
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.models.quant_strategy_config import QuantStrategyConfig
 from app.models.user import User
 from app.services.market_calendar_service import MarketCalendarService
-from app.services.market_scan_backtest import ENGINE_VERSION, ScanPriceChanged, simulate_portfolio
+from app.quant.portfolio import ENGINE_VERSION, ScanPriceChanged
 from app.services.notification_service import NotificationService
 from app.services.stock_service import FUTURES_BASIS_SYMBOL_MAP, StockService
 from app.services.vix_option_strategy_trade_service import VixOptionStrategyTradeService
@@ -157,36 +187,8 @@ CN_INDEX_STRATEGY_FILTER_KEYS = [
     "kdj-d",
     "kdj-j",
 ]
-SEQUENCE_STRATEGY_SERIES_KEYS = [
-    "market-breadth-up-pct",
-    "market-emotion",
-    "market-qvix",
-    "market-basis-main",
-    "target-up-pct",
-    "target-down-pct",
-    "target-high-new-high",
-    "target-close-new-high",
-    "target-ma-bias-1",
-    "target-ma-bias-2",
-    "target-ma-bias-3",
-    "target-ma-bias-4",
-]
-SEQUENCE_STRATEGY_NEW_HIGH_SERIES_KEYS = {
-    "target-high-new-high",
-    "target-close-new-high",
-}
-SEQUENCE_STRATEGY_MA_BIAS_SERIES_KEYS = {
-    "target-ma-bias-1",
-    "target-ma-bias-2",
-    "target-ma-bias-3",
-    "target-ma-bias-4",
-}
-SEQUENCE_STRATEGY_OPERATORS = {"gt", "gte", "lt", "lte"}
-SEQUENCE_STRATEGY_MARKET_MACRO_SERIES_KEYS = {
-    "market-emotion",
-    "market-qvix",
-    "market-basis-main",
-}
+
+
 SEQUENCE_MARKET_MACRO_INDEX_NAMES = {"上证指数", "沪深300", "中证500", "中证1000"}
 SCAN_BOARD_FILTER_KEYS = {"main", "chinext", "star", "bse"}
 RESEARCH_OPTION_EXCHANGES = {"SSE", "SZSE", "CFFEX"}
@@ -518,9 +520,8 @@ CFFEX_NET_SHORT_PRODUCT_BY_INDEX_CODE = {
 }
 CFFEX_NET_SHORT_CORE_PRODUCTS = ["IH", "IF", "IC", "IM"]
 INDEX_DASHBOARD_RECENT_LIMIT = 750
-BUY_POSITION_SEARCH_RATIOS = [step / 100 for step in range(20, 101, 5)]
-SELL_POSITION_SEARCH_RATIOS = [step / 100 for step in range(5, 101, 5)]
-OPTIMIZATION_TOLERANCE = 1e-9
+
+
 DEFAULT_SCAN_INITIAL_CAPITAL = 1_000_000.0
 DEFAULT_SCAN_BUY_AMOUNT = 10_000.0
 DEFAULT_SCAN_BUY_OFFSET = 1
@@ -660,12 +661,6 @@ NDX_BASIS_ROLL_DATES = {
     "2026-03-18",
 }
 NDX_BASIS_ROLL_START_DATE = date(2022, 9, 12)
-
-
-def _date_text(value: object) -> str:
-    if hasattr(value, "isoformat"):
-        return value.isoformat()
-    return str(value)
 
 
 def _parse_date_value(value: object) -> date | None:
@@ -862,290 +857,51 @@ def _build_sequence_qvix_values(rows: list[dict]) -> dict[str, float]:
     }
 
 
-def _to_float(value: object) -> float | None:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _positive_reciprocal(value: object) -> float | None:
-    numeric_value = _to_float(value)
-    if numeric_value is None or not isfinite(numeric_value) or numeric_value <= 0:
-        return None
-    return 1 / numeric_value
-
-
-def _finite_float(value: object) -> float | None:
-    numeric_value = _to_float(value)
-    if numeric_value is None or not isfinite(numeric_value):
-        return None
-    return numeric_value
-
-
-def _optional_int(value: object) -> int | None:
-    if value is None or value == "":
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _sort_candles(candles: list[dict]) -> list[dict]:
-    normalized: list[dict] = []
-    for item in candles:
-        open_price = _to_float(item.get("open"))
-        high_price = _to_float(item.get("high"))
-        low_price = _to_float(item.get("low"))
-        close_price = _to_float(item.get("close"))
-        if open_price is None or high_price is None or low_price is None or close_price is None:
-            continue
-        normalized.append(
-            {
-                "trade_date": _date_text(item.get("trade_date")),
-                "open": open_price,
-                "high": high_price,
-                "low": low_price,
-                "close": close_price,
-                "pct_chg": _to_float(item.get("pct_chg")) or 0.0,
-                "turnover_rate": _to_float(item.get("turnover_rate")),
-            }
-        )
-    return sorted(normalized, key=lambda item: item["trade_date"])
-
-
-def _calc_sma(values: list[float], period: int) -> list[float | None]:
-    result: list[float | None] = [None] * len(values)
-    rolling_sum = 0.0
-    for index, value in enumerate(values):
-        rolling_sum += value
-        if index >= period:
-            rolling_sum -= values[index - period]
-        if index >= period - 1:
-            result[index] = rolling_sum / period
-    return result
-
-
-def _calc_sma_nullable(values: list[object], period: int) -> list[float | None]:
-    if period <= 0:
-        return [None] * len(values)
-    result: list[float | None] = [None] * len(values)
-    rolling_sum = 0.0
-    valid_count = 0
-    numeric_values = [_to_float(value) for value in values]
-    for index, value in enumerate(numeric_values):
-        if value is not None:
-            rolling_sum += value
-            valid_count += 1
-        if index >= period:
-            dropped = numeric_values[index - period]
-            if dropped is not None:
-                rolling_sum -= dropped
-                valid_count -= 1
-        if index >= period - 1 and valid_count == period:
-            result[index] = rolling_sum / period
-    return result
-
-
-def _normalize_ma_periods(params: dict | None) -> list[int]:
-    defaults = [5, 10, 20, 60]
-    raw_periods = params.get("ma", {}).get("periods", defaults) if isinstance(params, dict) else defaults
-    period_values = raw_periods if isinstance(raw_periods, list) else defaults
-    normalized: list[int] = []
-    for index, fallback in enumerate(defaults):
-        try:
-            value = int(period_values[index])
-        except (IndexError, TypeError, ValueError):
-            value = fallback
-        normalized.append(value if value > 0 else fallback)
-    return normalized
-
-
-def _calc_ma_bias(close_price: object, ma_value: object) -> float | None:
-    close_value = _to_float(close_price)
-    ma_number = _to_float(ma_value)
-    if close_value is None or ma_number is None or ma_number <= 0:
-        return None
-    return (close_value - ma_number) / ma_number * 100
-
-
-def _sequence_operator_matches(value: object, operator: str, threshold: float) -> bool:
-    numeric_value = _to_float(value)
-    if numeric_value is None:
-        return False
-    if operator == "gt":
-        return numeric_value > threshold
-    if operator == "gte":
-        return numeric_value >= threshold
-    if operator == "lt":
-        return numeric_value < threshold
-    if operator == "lte":
-        return numeric_value <= threshold
-    return False
-
-
-def _calc_std(values: list[float], period: int, means: list[float | None]) -> list[float | None]:
-    result: list[float | None] = [None] * len(values)
-    for index in range(period - 1, len(values)):
-        mean = means[index]
-        if mean is None:
-            continue
-        variance_sum = 0.0
-        for offset in range(index - period + 1, index + 1):
-            diff = values[offset] - mean
-            variance_sum += diff * diff
-        result[index] = sqrt(variance_sum / period)
-    return result
-
-
-def _calc_ema(values: list[float], period: int) -> list[float]:
-    if not values:
-        return []
-    multiplier = 2 / (period + 1)
-    result = [values[0]]
-    for value in values[1:]:
-        result.append(value * multiplier + result[-1] * (1 - multiplier))
-    return result
-
-
-def _calc_macd(values: list[float], fast: int, slow: int, signal: int) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    ema_fast = _calc_ema(values, fast)
-    ema_slow = _calc_ema(values, slow)
-    dif: list[float | None] = [None] * len(values)
-    for index in range(len(values)):
-        if index >= slow - 1:
-            dif[index] = ema_fast[index] - ema_slow[index]
-
-    dea: list[float | None] = [None] * len(values)
-    seed_index = -1
-    for index in range(slow - 1, len(dif)):
-        slice_values = dif[index - signal + 1 : index + 1]
-        if len(slice_values) == signal and all(value is not None for value in slice_values):
-            dea[index] = sum(slice_values) / signal
-            seed_index = index
-            break
-
-    if seed_index >= 0:
-        multiplier = 2 / (signal + 1)
-        for index in range(seed_index + 1, len(dif)):
-            current_dif = dif[index]
-            previous_dea = dea[index - 1]
-            if current_dif is None or previous_dea is None:
-                continue
-            dea[index] = current_dif * multiplier + previous_dea * (1 - multiplier)
-
-    histogram: list[float | None] = [None] * len(values)
-    for index in range(len(values)):
-        if dif[index] is None or dea[index] is None:
-            continue
-        histogram[index] = 2 * (dif[index] - dea[index])
-
-    return dif, dea, histogram
-
-
-def _calc_kdj(
-    candles: list[dict],
-    period: int,
-    k_smoothing: int,
-    d_smoothing: int,
-) -> tuple[list[float | None], list[float | None], list[float | None]]:
-    k_values: list[float | None] = [None] * len(candles)
-    d_values: list[float | None] = [None] * len(candles)
-    j_values: list[float | None] = [None] * len(candles)
-    previous_k = 50.0
-    previous_d = 50.0
-
-    for index in range(period - 1, len(candles)):
-        window = candles[index - period + 1 : index + 1]
-        highest_high = max(item["high"] for item in window)
-        lowest_low = min(item["low"] for item in window)
-        denominator = highest_high - lowest_low
-        rsv = 50.0 if denominator == 0 else ((candles[index]["close"] - lowest_low) / denominator) * 100
-        current_k = ((k_smoothing - 1) * previous_k + rsv) / k_smoothing
-        current_d = ((d_smoothing - 1) * previous_d + current_k) / d_smoothing
-        current_j = 3 * current_k - 2 * current_d
-        k_values[index] = current_k
-        d_values[index] = current_d
-        j_values[index] = current_j
-        previous_k = current_k
-        previous_d = current_d
-
-    return k_values, d_values, j_values
-
-
-def _calc_wr(candles: list[dict], period: int) -> list[float | None]:
-    result: list[float | None] = [None] * len(candles)
-    for index in range(period - 1, len(candles)):
-        window = candles[index - period + 1 : index + 1]
-        highest_high = max(item["high"] for item in window)
-        lowest_low = min(item["low"] for item in window)
-        denominator = highest_high - lowest_low
-        result[index] = 0.0 if denominator == 0 else ((highest_high - candles[index]["close"]) / denominator) * 100
-    return result
-
-
-def _calc_rsi(values: list[float], period: int) -> list[float | None]:
-    result: list[float | None] = [None] * len(values)
-    if len(values) <= period:
-        return result
-
-    gain_sum = 0.0
-    loss_sum = 0.0
-    for index in range(1, period + 1):
-        change = values[index] - values[index - 1]
-        if change >= 0:
-            gain_sum += change
-        else:
-            loss_sum += abs(change)
-
-    average_gain = gain_sum / period
-    average_loss = loss_sum / period
-    result[period] = 100.0 if average_loss == 0 else 100 - 100 / (1 + average_gain / average_loss)
-
-    for index in range(period + 1, len(values)):
-        change = values[index] - values[index - 1]
-        gain = change if change > 0 else 0.0
-        loss = abs(change) if change < 0 else 0.0
-        average_gain = (average_gain * (period - 1) + gain) / period
-        average_loss = (average_loss * (period - 1) + loss) / period
-        result[index] = 100.0 if average_loss == 0 else 100 - 100 / (1 + average_gain / average_loss)
-
-    return result
-
-
-def _normalize_threshold(value: object) -> float | None:
-    return _to_float(value)
-
-
-def _normalize_ratio(value: object) -> float:
-    parsed = _to_float(value)
-    if parsed is None:
-        return 1.0
-    if parsed > 1:
-        return max(min(parsed / 100, 1.0), 0.0)
-    return max(min(parsed, 1.0), 0.0)
-
-
-def _position_bucket(position_pct: float) -> str:
-    if position_pct <= 0:
-        return "flat"
-    if position_pct <= 0.25:
-        return "light"
-    if position_pct <= 0.5:
-        return "medium"
-    if position_pct <= 0.75:
-        return "heavy"
-    return "full"
-
-
-def _round_metric(value: float) -> float:
-    return round(float(value), 6)
-
-
 class QuantService:
+    # Technical indicators and deterministic snapshots in trading-day order.
+    _build_stock_snapshots = staticmethod(indicators.build_stock_snapshots)
+
+    # Snapshot and sequence condition evaluation. No strategy persistence.
+    _normalize_sequence_groups = staticmethod(rules.normalize_sequence_groups)
+    _get_sequence_groups = staticmethod(rules.get_sequence_groups)
+    _sequence_group_hit_indexes = staticmethod(rules.sequence_group_hit_indexes)
+    _max_consecutive_days_in_groups = staticmethod(rules.max_consecutive_days_in_groups)
+    _sequence_groups_require_breadth = staticmethod(rules.sequence_groups_require_breadth)
+    _sequence_groups_require_market_macro = staticmethod(rules.sequence_groups_require_market_macro)
+    _sequence_groups_require_full_price_history = staticmethod(rules.sequence_groups_require_full_price_history)
+    _sequence_groups_require_ma_bias = staticmethod(rules.sequence_groups_require_ma_bias)
+    _matches_sequence_condition_at = staticmethod(rules.matches_sequence_condition_at)
+    _matches_sequence_group_at = staticmethod(rules.matches_sequence_group_at)
+    _build_sequence_signal_map = staticmethod(rules.build_sequence_signal_map)
+    _normalize_rule_groups = staticmethod(rules.normalize_rule_groups)
+    _legacy_filters_to_rule_groups = staticmethod(rules.legacy_filters_to_rule_groups)
+    _get_rule_groups = staticmethod(rules.get_rule_groups)
+    _matches_rule_condition = staticmethod(rules.matches_rule_condition)
+    _matches_rule_group = staticmethod(rules.matches_rule_group)
+    _matches_rule_groups = staticmethod(rules.matches_rule_groups)
+    _rule_group_hit_indexes = staticmethod(rules.rule_group_hit_indexes)
+
+    # Scan lookbacks, executable lots, event selection and valuation.
+    _resolve_scan_sell_trigger_lookback_days = staticmethod(scan.resolve_scan_sell_trigger_lookback_days)
+    _resolve_sequence_ma_bias_lookback_days = staticmethod(scan.resolve_sequence_ma_bias_lookback_days)
+    _resolve_scan_query_start_date = staticmethod(scan.resolve_scan_query_start_date)
+    _resolve_scan_lot_rule = staticmethod(scan.resolve_scan_lot_rule)
+    _round_up_lot_quantity = staticmethod(scan.round_up_lot_quantity)
+    _is_valid_scan_lot_quantity = staticmethod(scan.is_valid_scan_lot_quantity)
+    _resolve_scan_board_filter_key = staticmethod(scan.resolve_scan_board_filter_key)
+    _scan_board_is_allowed = staticmethod(scan.scan_board_is_allowed)
+    _build_scan_snapshots = staticmethod(scan.build_scan_snapshots)
+    _sequence_condition_cache_key = staticmethod(scan.sequence_condition_cache_key)
+    _build_scan_group_hits = staticmethod(scan.build_scan_group_hits)
+    _matches_scan_sell_trigger_at = staticmethod(scan.matches_scan_sell_trigger_at)
+    _last_candle_index_on_or_before = staticmethod(scan.last_candle_index_on_or_before)
+    _scan_execution_order = staticmethod(scan.scan_execution_order)
+    _scan_event_is_during_open_position = staticmethod(scan.scan_event_is_during_open_position)
+
+    # Position sizing, equity curves and ratio search.
+    _simulate_equity_curve = staticmethod(equity.simulate_equity_curve)
+    _optimize_position_pairs = staticmethod(equity.optimize_position_pairs)
+
     def __init__(self, db: Session):
         self.db = db
         self.stock_service = StockService(db)
@@ -4199,30 +3955,10 @@ class QuantService:
         start_date: date | None = None,
         end_date: date | None = None,
     ) -> list[dict]:
-        optional_selects = self._optional_index_dashboard_selects()
-        sql = (
-            f"SELECT "
-            f"`{settings.quant_index_dashboard_date_column}` AS trade_date, "
-            f"`{settings.quant_index_dashboard_name_column}` AS index_name, "
-            f"`{settings.quant_index_dashboard_emotion_column}` AS emotion_value, "
-            f"`{settings.quant_index_dashboard_main_basis_column}` AS main_basis, "
-            f"`{settings.quant_index_dashboard_month_basis_column}` AS month_basis, "
-            f"`{settings.quant_index_dashboard_breadth_up_count_column}` AS up_count, "
-            f"`{settings.quant_index_dashboard_breadth_total_count_column}` AS total_count, "
-            f"`{settings.quant_index_dashboard_breadth_up_pct_column}` AS up_ratio_pct"
-            f"{optional_selects} "
-            f"FROM `{settings.quant_index_dashboard_table_name}` "
-            f"WHERE `{settings.quant_index_dashboard_code_column}` = :index_code"
+        return dashboard.load_rows(
+            self.db, symbol=index_code, by_name=False, optional_selects=self._optional_index_dashboard_selects(),
+            start_date=start_date, end_date=end_date,
         )
-        params: dict[str, object] = {"index_code": index_code}
-        if start_date is not None:
-            sql += f" AND `{settings.quant_index_dashboard_date_column}` >= :start_date"
-            params["start_date"] = start_date
-        if end_date is not None:
-            sql += f" AND `{settings.quant_index_dashboard_date_column}` <= :end_date"
-            params["end_date"] = end_date
-        sql += f" ORDER BY `{settings.quant_index_dashboard_date_column}` ASC"
-        return [dict(row) for row in self.db.execute(text(sql), params).mappings().all()]
 
     def _load_risk_dashboard_rows(
         self,
@@ -4342,25 +4078,10 @@ class QuantService:
                 option["name"],
                 normalized_market,
             ):
-                exchange_option_rows = self._load_precomputed_index_indicator_rows(
-                    option["name"]
-                )
-                if resolved_start_date is not None:
-                    exchange_option_rows = [
-                        row
-                        for row in exchange_option_rows
-                        if row.get("trade_date") is not None
-                        and row["trade_date"] >= resolved_start_date
-                    ]
-                if end_date is not None:
-                    exchange_option_rows = [
-                        row
-                        for row in exchange_option_rows
-                        if row.get("trade_date") is not None
-                        and row["trade_date"] <= end_date
-                    ]
-                if not candles:
-                    exchange_option_rows = []
+                if candles:
+                    exchange_option_rows = self._load_precomputed_index_indicator_rows(
+                        option["name"], start_date=resolved_start_date, end_date=end_date,
+                    )
             supports_basis_panel = self._index_supports_basis(option["code"], option["name"], normalized_market)
             basis_rows = (
                 self._load_basis_rows_for_adjustment(
@@ -4577,15 +4298,9 @@ class QuantService:
             )
             return result
 
-        rows = self._load_precomputed_index_indicator_rows(auxiliary_source_name)
-
-        if resolved_start_date is not None:
-            rows = [row for row in rows if row.get("trade_date") is not None and row["trade_date"] >= resolved_start_date]
-        if end_date is not None:
-            rows = [row for row in rows if row.get("trade_date") is not None and row["trade_date"] <= end_date]
-
-        if not candles:
-            rows = []
+        rows = self._load_precomputed_index_indicator_rows(
+            auxiliary_source_name, start_date=resolved_start_date, end_date=end_date,
+        ) if candles else []
 
         contract_roll_markers = self._load_basis_contract_roll_markers(
             option["code"],
@@ -4933,6 +4648,9 @@ class QuantService:
         self,
         symbol_name: str,
         required_filter_keys: set[str] | None = None,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
     ) -> list[dict]:
         try:
             self._ensure_index_dashboard_table_ready()
@@ -4941,25 +4659,12 @@ class QuantService:
         source_name = self._resolve_index_auxiliary_source_name(symbol_name)
         optional_selects = self._optional_index_dashboard_selects(required_filter_keys)
 
-        sql = text(
-            f"SELECT "
-            f"`{settings.quant_index_dashboard_date_column}` AS trade_date, "
-            f"`{settings.quant_index_dashboard_name_column}` AS index_name, "
-            f"`{settings.quant_index_dashboard_emotion_column}` AS emotion_value, "
-            f"`{settings.quant_index_dashboard_main_basis_column}` AS main_basis, "
-            f"`{settings.quant_index_dashboard_month_basis_column}` AS month_basis, "
-            f"`{settings.quant_index_dashboard_breadth_up_count_column}` AS up_count, "
-            f"`{settings.quant_index_dashboard_breadth_total_count_column}` AS total_count, "
-            f"`{settings.quant_index_dashboard_breadth_up_pct_column}` AS up_ratio_pct"
-            f"{optional_selects} "
-            f"FROM `{settings.quant_index_dashboard_table_name}` "
-            f"WHERE `{settings.quant_index_dashboard_name_column}` = :index_name "
-            f"ORDER BY `{settings.quant_index_dashboard_date_column}` ASC"
-        )
         try:
-            return [dict(row) for row in self.db.execute(sql, {"index_name": source_name}).mappings().all()]
+            return dashboard.load_rows(
+                self.db, symbol=source_name, by_name=True, optional_selects=optional_selects,
+                start_date=start_date, end_date=end_date,
+            )
         except SQLAlchemyError as exc:
-            # A failed read cannot serve as a valid empty result or trigger fallback data.
             raise RuntimeError("指数看板暂时无法读取，请稍后重试") from exc
 
     def _build_basis_value_by_date(self, symbol_name: str) -> tuple[dict[str, float], dict[str, float]]:
@@ -5448,171 +5153,6 @@ class QuantService:
             )
         return snapshots
 
-    def _build_stock_snapshots(self, params: dict, candles: list[dict]) -> list[dict]:
-        sorted_candles = _sort_candles(candles)
-        if not sorted_candles:
-            return []
-
-        times = [item["trade_date"] for item in sorted_candles]
-        closes = [item["close"] for item in sorted_candles]
-        ma_periods = _normalize_ma_periods(params)
-        macd_params = params.get("macd", {})
-        kdj_params = params.get("kdj", {})
-        wr_params = params.get("wr", {})
-        rsi_params = params.get("rsi", {})
-        boll_params = params.get("boll", {})
-        boll_period = int(boll_params.get("period", 20))
-        boll_multiplier = float(boll_params.get("multiplier", 2))
-
-        ma_values = [_calc_sma(closes, period) for period in ma_periods]
-        boll_middle = _calc_sma(closes, boll_period)
-        boll_std = _calc_std(closes, boll_period, boll_middle)
-        boll_upper = [
-            middle + boll_multiplier * std if middle is not None and std is not None else None
-            for middle, std in zip(boll_middle, boll_std)
-        ]
-        boll_lower = [
-            middle - boll_multiplier * std if middle is not None and std is not None else None
-            for middle, std in zip(boll_middle, boll_std)
-        ]
-        macd_dif, macd_dea, macd_hist = _calc_macd(
-            closes,
-            int(macd_params.get("fast", 12)),
-            int(macd_params.get("slow", 26)),
-            int(macd_params.get("signal", 9)),
-        )
-        kdj_k, kdj_d, kdj_j = _calc_kdj(
-            sorted_candles,
-            int(kdj_params.get("period", 9)),
-            int(kdj_params.get("kSmoothing", 3)),
-            int(kdj_params.get("dSmoothing", 3)),
-        )
-        wr_values = _calc_wr(sorted_candles, int(wr_params.get("period", 14)))
-        rsi_values = _calc_rsi(closes, int(rsi_params.get("period", 14)))
-
-        snapshots: list[dict] = []
-        for index, trade_date in enumerate(times):
-            snapshots.append(
-                {
-                    "trade_date": trade_date,
-                    "close": closes[index],
-                    "high": sorted_candles[index]["high"],
-                    "low": sorted_candles[index]["low"],
-                    "values": {
-                        "pct-chg": sorted_candles[index]["pct_chg"],
-                        "turnover-rate": (
-                            sorted_candles[index]["turnover_rate"] * 100
-                            if sorted_candles[index].get("turnover_rate") is not None
-                            else None
-                        ),
-                        "rsi": rsi_values[index],
-                        "wr": wr_values[index],
-                        "macd-dif": macd_dif[index],
-                        "macd-dea": macd_dea[index],
-                        "macd-histogram": macd_hist[index],
-                        "kdj-k": kdj_k[index],
-                        "kdj-d": kdj_d[index],
-                        "kdj-j": kdj_j[index],
-                        "ma-1": ma_values[0][index] if len(ma_values) > 0 else None,
-                        "ma-2": ma_values[1][index] if len(ma_values) > 1 else None,
-                        "ma-3": ma_values[2][index] if len(ma_values) > 2 else None,
-                        "ma-4": ma_values[3][index] if len(ma_values) > 3 else None,
-                        "target-ma-bias-1": _calc_ma_bias(closes[index], ma_values[0][index] if len(ma_values) > 0 else None),
-                        "target-ma-bias-2": _calc_ma_bias(closes[index], ma_values[1][index] if len(ma_values) > 1 else None),
-                        "target-ma-bias-3": _calc_ma_bias(closes[index], ma_values[2][index] if len(ma_values) > 2 else None),
-                        "target-ma-bias-4": _calc_ma_bias(closes[index], ma_values[3][index] if len(ma_values) > 3 else None),
-                        "boll-upper": boll_upper[index],
-                        "boll-middle": boll_middle[index],
-                        "boll-lower": boll_lower[index],
-                    },
-                }
-            )
-        return snapshots
-
-    def _normalize_sequence_groups(self, raw_groups: object) -> list[dict]:
-        if not isinstance(raw_groups, list):
-            return []
-
-        normalized_groups: list[dict] = []
-        allowed_series_keys = set(SEQUENCE_STRATEGY_SERIES_KEYS)
-        for raw_group in raw_groups:
-            if not isinstance(raw_group, dict):
-                continue
-            raw_conditions = raw_group.get("conditions")
-            if not isinstance(raw_conditions, list):
-                continue
-
-            conditions: list[dict] = []
-            for raw_condition in raw_conditions:
-                if not isinstance(raw_condition, dict):
-                    continue
-                series_key = str(raw_condition.get("series_key", "")).strip()
-                if series_key in SEQUENCE_STRATEGY_NEW_HIGH_SERIES_KEYS:
-                    conditions.append(
-                        {
-                            "series_key": series_key,
-                            "operator": "gt",
-                            "threshold": 0.0,
-                            "consecutive_days": 1,
-                        }
-                    )
-                    continue
-                operator = str(raw_condition.get("operator", "")).strip()
-                threshold = _normalize_threshold(raw_condition.get("threshold"))
-                consecutive_days = raw_condition.get("consecutive_days")
-                try:
-                    consecutive_days_value = int(consecutive_days)
-                except (TypeError, ValueError):
-                    consecutive_days_value = 0
-                if (
-                    series_key not in allowed_series_keys
-                    or operator not in SEQUENCE_STRATEGY_OPERATORS
-                    or threshold is None
-                    or consecutive_days_value <= 0
-                ):
-                    continue
-                conditions.append(
-                    {
-                        "series_key": series_key,
-                        "operator": operator,
-                        "threshold": threshold,
-                        "consecutive_days": consecutive_days_value,
-                    }
-                )
-
-            if conditions:
-                normalized_groups.append({"conditions": conditions})
-
-        return normalized_groups
-
-    def _get_sequence_groups(self, strategy: QuantStrategyConfig, side: str) -> list[dict]:
-        raw_groups = getattr(strategy, f"{side}_sequence_groups", None)
-        return self._normalize_sequence_groups(raw_groups)
-
-    def _sequence_group_hit_indexes(self, snapshots: list[dict], index: int, groups: list[dict]) -> list[int]:
-        matches: list[int] = []
-        for group_index, group in enumerate(groups):
-            if self._matches_sequence_group_at(snapshots, index, group):
-                matches.append(group_index + 1)
-        return matches
-
-    def _max_consecutive_days_in_groups(self, groups: list[dict]) -> int:
-        max_days = 0
-        for group in groups:
-            for condition in group.get("conditions", []):
-                try:
-                    max_days = max(max_days, int(condition.get("consecutive_days") or 0))
-                except (TypeError, ValueError):
-                    continue
-        return max_days
-
-    def _sequence_groups_require_breadth(self, groups: list[dict]) -> bool:
-        for group in groups:
-            for condition in group.get("conditions", []):
-                if str(condition.get("series_key", "")).strip() == "market-breadth-up-pct":
-                    return True
-        return False
-
     def _load_sequence_breadth_values_by_date(
         self,
         start_date: date | None = None,
@@ -5632,27 +5172,6 @@ class QuantService:
             sql += " AND trade_date <= :end_date"
         rows = [dict(row) for row in self.db.execute(text(sql), params).mappings().all()]
         return _build_sequence_dashboard_breadth_values(rows)
-
-    def _sequence_groups_require_market_macro(self, groups: list[dict]) -> bool:
-        for group in groups:
-            for condition in group.get("conditions", []):
-                if str(condition.get("series_key", "")).strip() in SEQUENCE_STRATEGY_MARKET_MACRO_SERIES_KEYS:
-                    return True
-        return False
-
-    def _sequence_groups_require_full_price_history(self, groups: list[dict]) -> bool:
-        for group in groups:
-            for condition in group.get("conditions", []):
-                if str(condition.get("series_key", "")).strip() in SEQUENCE_STRATEGY_NEW_HIGH_SERIES_KEYS:
-                    return True
-        return False
-
-    def _sequence_groups_require_ma_bias(self, groups: list[dict]) -> bool:
-        for group in groups:
-            for condition in group.get("conditions", []):
-                if str(condition.get("series_key", "")).strip() in SEQUENCE_STRATEGY_MA_BIAS_SERIES_KEYS:
-                    return True
-        return False
 
     def _load_sequence_market_macro_values_by_date(
         self,
@@ -5729,85 +5248,10 @@ class QuantService:
             if requires_macro
             else {}
         )
-        ma_values: list[list[float | None]] = []
-        if strategy_type in {"stock", "etf"}:
-            closes = [item["close"] for item in sorted_candles]
-            ma_values = [_calc_sma(closes, period) for period in _normalize_ma_periods(strategy.indicator_params or {})]
-
-        snapshots: list[dict] = []
-        prior_max_high: float | None = None
-        prior_max_close: float | None = None
-        for index, candle in enumerate(sorted_candles):
-            trade_date = candle["trade_date"]
-            high_price = _to_float(candle.get("high"))
-            close_price = _to_float(candle.get("close"))
-            high_is_new_high = (
-                high_price is not None and prior_max_high is not None and high_price > prior_max_high
-            )
-            close_is_new_high = (
-                close_price is not None and prior_max_close is not None and close_price > prior_max_close
-            )
-            snapshots.append(
-                {
-                    "trade_date": trade_date,
-                    "values": {
-                        "target-up-pct": candle.get("pct_chg") if _to_float(candle.get("pct_chg")) and _to_float(candle.get("pct_chg")) > 0 else None,
-                        "target-down-pct": abs(_to_float(candle.get("pct_chg"))) if _to_float(candle.get("pct_chg")) and _to_float(candle.get("pct_chg")) < 0 else None,
-                        "market-breadth-up-pct": breadth_by_date.get(trade_date),
-                        **(macro_by_date.get(_date_text(trade_date), {})),
-                        "target-high-new-high": 1.0 if high_is_new_high else 0.0,
-                        "target-close-new-high": 1.0 if close_is_new_high else 0.0,
-                        "target-ma-bias-1": _calc_ma_bias(close_price, ma_values[0][index] if len(ma_values) > 0 else None),
-                        "target-ma-bias-2": _calc_ma_bias(close_price, ma_values[1][index] if len(ma_values) > 1 else None),
-                        "target-ma-bias-3": _calc_ma_bias(close_price, ma_values[2][index] if len(ma_values) > 2 else None),
-                        "target-ma-bias-4": _calc_ma_bias(close_price, ma_values[3][index] if len(ma_values) > 3 else None),
-                    },
-                }
-            )
-            if high_price is not None:
-                prior_max_high = high_price if prior_max_high is None else max(prior_max_high, high_price)
-            if close_price is not None:
-                prior_max_close = close_price if prior_max_close is None else max(prior_max_close, close_price)
-        return snapshots
-
-    def _matches_sequence_condition_at(self, snapshots: list[dict], index: int, condition: dict) -> bool:
-        consecutive_days = int(condition.get("consecutive_days") or 0)
-        if consecutive_days <= 0 or index - consecutive_days + 1 < 0:
-            return False
-
-        series_key = str(condition.get("series_key", "")).strip()
-        operator = str(condition.get("operator", "")).strip()
-        threshold = _normalize_threshold(condition.get("threshold"))
-        if series_key not in SEQUENCE_STRATEGY_SERIES_KEYS or operator not in SEQUENCE_STRATEGY_OPERATORS or threshold is None:
-            return False
-
-        start_index = index - consecutive_days + 1
-        for cursor in range(start_index, index + 1):
-            value = snapshots[cursor].get("values", {}).get(series_key)
-            if not _sequence_operator_matches(value, operator, threshold):
-                return False
-        return True
-
-    def _matches_sequence_group_at(self, snapshots: list[dict], index: int, group: dict) -> bool:
-        conditions = group.get("conditions")
-        if not isinstance(conditions, list) or not conditions:
-            return False
-        return all(self._matches_sequence_condition_at(snapshots, index, condition) for condition in conditions)
-
-    def _build_sequence_signal_map(self, strategy: QuantStrategyConfig, snapshots: list[dict]) -> dict[str, str]:
-        buy_groups = self._get_sequence_groups(strategy, "buy")
-        sell_groups = self._get_sequence_groups(strategy, "sell")
-        signal_map: dict[str, str] = {}
-        for index, snapshot in enumerate(snapshots):
-            is_buy = any(self._matches_sequence_group_at(snapshots, index, group) for group in buy_groups)
-            is_sell = any(self._matches_sequence_group_at(snapshots, index, group) for group in sell_groups)
-            if is_buy and is_sell:
-                signal_map[snapshot["trade_date"]] = "purple"
-            elif is_buy:
-                signal_map[snapshot["trade_date"]] = "blue"
-            elif is_sell:
-                signal_map[snapshot["trade_date"]] = "red"
-        return signal_map
+        return indicators.build_sequence_snapshots(
+            sorted_candles, strategy_type, getattr(strategy, "indicator_params", None) or {},
+            breadth_by_date, macro_by_date,
+        )
 
     def _parse_optional_date(self, value: object) -> date | None:
         if value is None or value == "":
@@ -5840,65 +5284,6 @@ class QuantService:
             "scan_start_date": scan_start_date,
             "scan_end_date": scan_end_date,
         }
-
-    def _resolve_scan_sell_trigger_lookback_days(self, indicator_params: dict, trade_config: dict) -> int:
-        sell_trigger = trade_config.get("sell_trigger")
-        if not isinstance(sell_trigger, dict) or not sell_trigger.get("enabled"):
-            return 0
-        target = str(sell_trigger.get("target") or "")
-        if target.startswith("ma-"):
-            try:
-                period_index = int(target.split("-", 1)[1]) - 1
-            except (IndexError, TypeError, ValueError):
-                period_index = 0
-            raw_periods = indicator_params.get("ma", {}).get("periods", [5, 10, 20, 60])
-            period_values = raw_periods if isinstance(raw_periods, list) else [5, 10, 20, 60]
-            try:
-                period = int(period_values[period_index])
-            except (IndexError, TypeError, ValueError):
-                period = 60
-        else:
-            try:
-                period = int(indicator_params.get("boll", {}).get("period", 20))
-            except (TypeError, ValueError):
-                period = 20
-        return max(60, period * 4)
-
-    def _resolve_sequence_ma_bias_lookback_days(self, groups: list[dict], indicator_params: dict) -> int:
-        period_indexes: set[int] = set()
-        for group in groups:
-            for condition in group.get("conditions", []):
-                series_key = str(condition.get("series_key", "")).strip()
-                if series_key not in SEQUENCE_STRATEGY_MA_BIAS_SERIES_KEYS:
-                    continue
-                try:
-                    period_indexes.add(int(series_key.rsplit("-", 1)[1]) - 1)
-                except (IndexError, TypeError, ValueError):
-                    continue
-        if not period_indexes:
-            return 0
-        ma_periods = _normalize_ma_periods(indicator_params)
-        selected_periods = [ma_periods[index] for index in period_indexes if 0 <= index < len(ma_periods)]
-        if not selected_periods:
-            return 0
-        max_period = max(selected_periods)
-        return max(60, max_period * 4)
-
-    def _resolve_scan_query_start_date(
-        self,
-        start_date: date,
-        buy_groups: list[dict],
-        indicator_params: dict | None = None,
-        trade_config: dict | None = None,
-    ) -> date:
-        max_days = self._max_consecutive_days_in_groups(buy_groups)
-        sell_trigger_lookback = self._resolve_scan_sell_trigger_lookback_days(
-            indicator_params or {},
-            trade_config or {},
-        )
-        ma_bias_lookback = self._resolve_sequence_ma_bias_lookback_days(buy_groups, indicator_params or {})
-        lookback_days = max(60, max_days * 5, sell_trigger_lookback, ma_bias_lookback)
-        return start_date - timedelta(days=lookback_days)
 
     def _normalize_scan_page(self, page: int | None = None, page_size: int | None = None) -> tuple[int, int]:
         normalized_page = int(page or 1)
@@ -5971,209 +5356,6 @@ class QuantService:
             "matched_events": matched_events[offset : offset + normalized_size],
         }
 
-    def _resolve_scan_lot_rule(self, strategy_type: str, board: str | None) -> dict | None:
-        if strategy_type == "etf":
-            return {"min_qty": 100, "step": 100, "mode": "multiple", "label": "ETF 100份起，100份递增"}
-        normalized_board = str(board or "").strip()
-        if not normalized_board:
-            return None
-        if "科创板" in normalized_board:
-            return {"min_qty": 200, "step": 1, "mode": "after_minimum", "label": "科创板 200股起，200股以上每次 1 股"}
-        if "北交所" in normalized_board or "北证" in normalized_board:
-            return {"min_qty": 100, "step": 1, "mode": "after_minimum", "label": "北交所 100股起，100股以上每次 1 股"}
-        if "主板" in normalized_board:
-            return {"min_qty": 100, "step": 100, "mode": "multiple", "label": "主板 100股起，100股递增"}
-        if "创业板" in normalized_board:
-            return {"min_qty": 100, "step": 100, "mode": "multiple", "label": "创业板 100股起，100股递增"}
-        return None
-
-    def _round_up_lot_quantity(self, raw_quantity: float, lot_rule: dict) -> int | None:
-        if raw_quantity <= 0:
-            return None
-        min_qty = int(lot_rule.get("min_qty") or 0)
-        step = int(lot_rule.get("step") or 1)
-        mode = str(lot_rule.get("mode") or "multiple")
-        if mode == "after_minimum":
-            return max(min_qty, int(ceil(raw_quantity)))
-        return max(min_qty, int(ceil(raw_quantity / step) * step))
-
-    def _is_valid_scan_lot_quantity(self, quantity: int | None, lot_rule: dict | None) -> bool:
-        if quantity is None or lot_rule is None:
-            return False
-        min_qty = int(lot_rule.get("min_qty") or 0)
-        step = int(lot_rule.get("step") or 1)
-        mode = str(lot_rule.get("mode") or "multiple")
-        if quantity < min_qty or step <= 0:
-            return False
-        if mode == "after_minimum":
-            return (quantity - min_qty) % step == 0
-        return quantity % step == 0
-
-    def _resolve_scan_board_filter_key(self, board: object) -> str | None:
-        normalized_board = str(board or "").strip()
-        if not normalized_board:
-            return None
-        if "科创板" in normalized_board:
-            return "star"
-        if "北交所" in normalized_board or "北证" in normalized_board:
-            return "bse"
-        if "创业板" in normalized_board:
-            return "chinext"
-        if "主板" in normalized_board:
-            return "main"
-        return None
-
-    def _scan_board_is_allowed(self, board: object, board_filters: list[str]) -> bool:
-        if not board_filters:
-            return True
-        board_key = self._resolve_scan_board_filter_key(board)
-        return board_key in set(board_filters)
-
-    def _build_scan_snapshots(
-        self,
-        candles: list[dict],
-        breadth_by_date: dict[str, float | None],
-        *,
-        initial_max_high: object = None,
-        initial_max_close: object = None,
-        macro_by_date: dict[str, dict[str, float]] | None = None,
-        indicator_params: dict | None = None,
-    ) -> list[dict]:
-        snapshots: list[dict] = []
-        prior_max_high = _to_float(initial_max_high)
-        prior_max_close = _to_float(initial_max_close)
-        macro_by_date = macro_by_date or {}
-        ma_values: list[list[float | None]] = []
-        if indicator_params is not None:
-            closes = [candle.get("close") for candle in candles]
-            ma_values = [_calc_sma_nullable(closes, period) for period in _normalize_ma_periods(indicator_params)]
-        for index, candle in enumerate(candles):
-            trade_date = _date_text(candle.get("trade_date"))
-            pct_chg = _to_float(candle.get("pct_chg"))
-            high_price = _to_float(candle.get("high"))
-            close_price = _to_float(candle.get("close"))
-            high_is_new_high = (
-                high_price is not None and prior_max_high is not None and high_price > prior_max_high
-            )
-            close_is_new_high = (
-                close_price is not None and prior_max_close is not None and close_price > prior_max_close
-            )
-            snapshots.append(
-                {
-                    "trade_date": trade_date,
-                    "values": {
-                        "target-up-pct": pct_chg if pct_chg is not None and pct_chg > 0 else None,
-                        "target-down-pct": abs(pct_chg) if pct_chg is not None and pct_chg < 0 else None,
-                        "market-breadth-up-pct": breadth_by_date.get(trade_date),
-                        **macro_by_date.get(trade_date, {}),
-                        "target-high-new-high": 1.0 if high_is_new_high else 0.0,
-                        "target-close-new-high": 1.0 if close_is_new_high else 0.0,
-                        "target-ma-bias-1": _calc_ma_bias(close_price, ma_values[0][index] if len(ma_values) > 0 else None),
-                        "target-ma-bias-2": _calc_ma_bias(close_price, ma_values[1][index] if len(ma_values) > 1 else None),
-                        "target-ma-bias-3": _calc_ma_bias(close_price, ma_values[2][index] if len(ma_values) > 2 else None),
-                        "target-ma-bias-4": _calc_ma_bias(close_price, ma_values[3][index] if len(ma_values) > 3 else None),
-                    },
-                }
-            )
-            if high_price is not None:
-                prior_max_high = high_price if prior_max_high is None else max(prior_max_high, high_price)
-            if close_price is not None:
-                prior_max_close = close_price if prior_max_close is None else max(prior_max_close, close_price)
-        return snapshots
-
-    def _sequence_condition_cache_key(self, condition: dict) -> tuple[str, str, float, int] | None:
-        series_key = str(condition.get("series_key", "")).strip()
-        operator = str(condition.get("operator", "")).strip()
-        threshold = _normalize_threshold(condition.get("threshold"))
-        consecutive_days = int(condition.get("consecutive_days") or 0)
-        if (
-            series_key not in SEQUENCE_STRATEGY_SERIES_KEYS
-            or operator not in SEQUENCE_STRATEGY_OPERATORS
-            or threshold is None
-            or consecutive_days <= 0
-        ):
-            return None
-        return (series_key, operator, float(threshold), consecutive_days)
-
-    def _build_scan_group_hits(self, snapshots: list[dict], groups: list[dict]) -> list[list[int]]:
-        if not snapshots or not groups:
-            return [[] for _ in snapshots]
-
-        condition_keys: dict[tuple[str, str, float, int], tuple[str, str, float, int]] = {}
-        group_condition_keys: list[list[tuple[str, str, float, int]]] = []
-        for group in groups:
-            normalized_keys: list[tuple[str, str, float, int]] = []
-            for condition in group.get("conditions", []):
-                condition_key = self._sequence_condition_cache_key(condition)
-                if condition_key is None:
-                    continue
-                condition_keys[condition_key] = condition_key
-                normalized_keys.append(condition_key)
-            group_condition_keys.append(normalized_keys)
-
-        if not condition_keys:
-            return [[] for _ in snapshots]
-
-        condition_matches: dict[tuple[str, str, float, int], list[bool]] = {}
-        for condition_key in condition_keys:
-            series_key, operator, threshold, consecutive_days = condition_key
-            streak = 0
-            matches = [False] * len(snapshots)
-            for index, snapshot in enumerate(snapshots):
-                value = snapshot.get("values", {}).get(series_key)
-                is_match = _sequence_operator_matches(value, operator, threshold)
-                streak = streak + 1 if is_match else 0
-                matches[index] = streak >= consecutive_days
-            condition_matches[condition_key] = matches
-
-        hit_indexes_by_snapshot: list[list[int]] = [[] for _ in snapshots]
-        for group_index, normalized_keys in enumerate(group_condition_keys):
-            if not normalized_keys:
-                continue
-            for index in range(len(snapshots)):
-                if all(condition_matches[condition_key][index] for condition_key in normalized_keys):
-                    hit_indexes_by_snapshot[index].append(group_index + 1)
-        return hit_indexes_by_snapshot
-
-    def _matches_scan_sell_trigger_at(self, snapshot: dict | None, sell_trigger: dict | None) -> bool:
-        if not snapshot or not isinstance(sell_trigger, dict) or not sell_trigger.get("enabled"):
-            return False
-        close_price = _to_float(snapshot.get("close"))
-        target_value = _to_float(snapshot.get("values", {}).get(str(sell_trigger.get("target") or "")))
-        operator = str(sell_trigger.get("operator") or "")
-        if close_price is None or target_value is None:
-            return False
-        if operator == "gt":
-            return close_price > target_value
-        if operator == "lt":
-            return close_price < target_value
-        return False
-
-    def _last_candle_index_on_or_before(self, candles: list[dict], end_date_text: str) -> int | None:
-        last_index: int | None = None
-        for index, candle in enumerate(candles):
-            if _date_text(candle.get("trade_date")) <= end_date_text:
-                last_index = index
-            else:
-                break
-        return last_index
-
-    def _scan_execution_order(self, basis: object) -> int:
-        return 0 if str(basis or "open").strip().lower() == "open" else 1
-
-    def _scan_event_is_during_open_position(
-        self,
-        *,
-        signal_rank: tuple[object, int],
-        buy_rank: tuple[object, int],
-        active_sell_rank: tuple[object, int] | None,
-    ) -> bool:
-        if active_sell_rank is None:
-            return False
-        if buy_rank <= active_sell_rank:
-            return True
-        return signal_rank < active_sell_rank
-
     def _build_market_scan_events(
         self, payload: dict, *, notification_date: date | None = None
     ) -> tuple[dict, list[dict]]:
@@ -6183,7 +5365,6 @@ class QuantService:
         requires_full_price_history = self._sequence_groups_require_full_price_history(
             normalized_payload["buy_sequence_groups"]
         )
-        requires_ma_bias = self._sequence_groups_require_ma_bias(normalized_payload["buy_sequence_groups"])
         query_start_date = self._resolve_scan_query_start_date(
             normalized_payload["scan_start_date"],
             normalized_payload["buy_sequence_groups"],
@@ -6192,7 +5373,6 @@ class QuantService:
         )
         strategy_type = normalized_payload["strategy_type"]
         trade_config = normalized_payload["scan_trade_config"]
-        board_filters = trade_config.get("board_filters") or []
         sell_trigger = trade_config.get("sell_trigger")
         uses_dynamic_sell = isinstance(sell_trigger, dict) and bool(sell_trigger.get("enabled"))
         query_end_date = (
@@ -6227,228 +5407,10 @@ class QuantService:
             end_date=query_end_date,
         )
 
-        buy_offset = int(trade_config["buy_offset_trading_days"])
-        sell_offset = int(trade_config["sell_offset_trading_days"])
-        buy_basis = str(trade_config["buy_price_basis"])
-        sell_basis = str(trade_config["sell_price_basis"])
-        scan_start_date_text = normalized_payload["scan_start_date"].isoformat()
-        scan_end_date_text = cutoff.isoformat()
-
-        if for_notification:
-            market_values = {
-                "market-breadth-up-pct": breadth_by_date.get(scan_end_date_text),
-                **macro_by_date.get(scan_end_date_text, {}),
-            }
-            for group in normalized_payload["buy_sequence_groups"]:
-                for condition in group["conditions"]:
-                    key = condition["series_key"]
-                    if key == "market-breadth-up-pct" or key in SEQUENCE_STRATEGY_MARKET_MACRO_SERIES_KEYS:
-                        value = market_values.get(key)
-                        if value is None or not isfinite(value):
-                            raise ValueError(f"通知基准日缺少策略所需的市场指标（{key}）")
-
-        matched_events: list[dict] = []
-        has_basis_quotes = False
-
-        for target_code, target_payload in sorted(scan_universe.items()):
-            if strategy_type == "stock" and not self._scan_board_is_allowed(target_payload.get("board"), board_filters):
-                continue
-            target_candles = target_payload.get("candles") or []
-            if not target_candles:
-                continue
-            if for_notification:
-                if _date_text(target_candles[-1]["trade_date"]) > scan_end_date_text:
-                    target_candles = [
-                        row for row in target_candles if _date_text(row["trade_date"]) <= scan_end_date_text
-                    ]
-                if not target_candles or _date_text(target_candles[-1]["trade_date"]) != scan_end_date_text:
-                    continue
-                if (_finite_float(target_candles[-1].get("close")) or 0) <= 0:
-                    continue
-                has_basis_quotes = True
-            snapshots = self._build_scan_snapshots(
-                target_candles,
-                breadth_by_date,
-                initial_max_high=target_payload.get("history_max_high"),
-                initial_max_close=target_payload.get("history_max_close"),
-                macro_by_date=macro_by_date,
-                indicator_params=normalized_payload["indicator_params"] if requires_ma_bias else None,
-            )
-            if not snapshots:
-                continue
-            hit_buy_groups_by_index = self._build_scan_group_hits(snapshots, normalized_payload["buy_sequence_groups"])
-            indicator_snapshots_by_date = (
-                {
-                    _date_text(item.get("trade_date")): item
-                    for item in self._build_stock_snapshots(normalized_payload["indicator_params"], target_candles)
-                }
-                if uses_dynamic_sell
-                else {}
-            )
-            fallback_sell_index = self._last_candle_index_on_or_before(target_candles, scan_end_date_text)
-            board = target_payload.get("board")
-            lot_rule = self._resolve_scan_lot_rule(strategy_type, board)
-            active_sell_rank: tuple[int, int] | None = None
-            for index, (snapshot, hit_buy_groups) in enumerate(zip(snapshots, hit_buy_groups_by_index, strict=False)):
-                signal_date = _date_text(snapshot["trade_date"])
-                if signal_date < scan_start_date_text or signal_date > scan_end_date_text:
-                    continue
-                if not hit_buy_groups:
-                    continue
-
-                buy_index = index + buy_offset
-                sell_index = index + sell_offset
-                disabled_reason: str | None = None
-                buy_date: str | None = None
-                sell_date: str | None = None
-                sell_trigger_date: str | None = None
-                sell_reason: str | None = "trigger" if uses_dynamic_sell else "offset"
-                buy_price: float | None = None
-                sell_price: float | None = None
-                planned_quantity: int | None = None
-                planned_buy_amount: float | None = None
-                tradable = True
-                buy_rank: tuple[int, int] | None = None
-                sell_rank: tuple[int, int] | None = None
-
-                if buy_index >= len(target_candles):
-                    tradable = False
-                    disabled_reason = "买入日期不足"
-                else:
-                    buy_candle = target_candles[buy_index]
-                    buy_date = _date_text(buy_candle["trade_date"])
-                    buy_price = _finite_float(buy_candle.get(buy_basis))
-                    buy_rank = (buy_index, self._scan_execution_order(buy_basis))
-
-                if buy_rank is not None and self._scan_event_is_during_open_position(
-                    signal_rank=(index, 1),
-                    buy_rank=buy_rank,
-                    active_sell_rank=active_sell_rank,
-                ):
-                    continue
-
-                if tradable and uses_dynamic_sell:
-                    if fallback_sell_index is None:
-                        tradable = False
-                        disabled_reason = "扫描结束日前无可用卖出价格"
-                    elif buy_index > fallback_sell_index:
-                        tradable = False
-                        disabled_reason = "买入执行日超过扫描结束日"
-                    else:
-                        trigger_start_index = buy_index if buy_basis == "open" else buy_index + 1
-                        trigger_index: int | None = None
-                        for cursor in range(trigger_start_index, fallback_sell_index + 1):
-                            cursor_date = _date_text(target_candles[cursor].get("trade_date"))
-                            if self._matches_scan_sell_trigger_at(
-                                indicator_snapshots_by_date.get(cursor_date),
-                                sell_trigger,
-                            ):
-                                trigger_index = cursor
-                                break
-
-                        if trigger_index is not None:
-                            sell_trigger_date = _date_text(target_candles[trigger_index].get("trade_date"))
-                            sell_reason = "trigger"
-                            execution_index = trigger_index + 1
-                            if execution_index >= len(target_candles):
-                                tradable = False
-                                disabled_reason = "缺少次日卖出执行价"
-                            else:
-                                sell_candle = target_candles[execution_index]
-                                sell_date = _date_text(sell_candle.get("trade_date"))
-                                sell_price = _finite_float(sell_candle.get(sell_basis))
-                        else:
-                            sell_reason = "fallback_end"
-                            sell_candle = target_candles[fallback_sell_index]
-                            sell_date = _date_text(sell_candle.get("trade_date"))
-                            sell_price = _finite_float(sell_candle.get("close"))
-                elif tradable and sell_index >= len(target_candles):
-                    tradable = False
-                    disabled_reason = "卖出日期不足"
-                elif tradable:
-                    sell_candle = target_candles[sell_index]
-                    sell_date = _date_text(sell_candle.get("trade_date"))
-                    sell_price = _finite_float(sell_candle.get(sell_basis))
-
-                if for_notification and buy_rank is not None and lot_rule and (buy_price or 0) > 0:
-                    # The observation cutoff is not the strategy's liquidation date.
-                    # A prior entry with no exit yet suppresses subsequent signals
-                    # for this target through the close of the notification day.
-                    if sell_date is None or (
-                        sell_reason == "fallback_end" and cutoff < normalized_payload["scan_end_date"]
-                    ):
-                        break
-
-                if tradable and buy_date and sell_date:
-                    if uses_dynamic_sell and sell_reason == "fallback_end":
-                        sell_rank = (fallback_sell_index if fallback_sell_index is not None else -1, 1)
-                    elif uses_dynamic_sell:
-                        sell_rank = (
-                            next(
-                                (
-                                    cursor
-                                    for cursor, candle in enumerate(target_candles)
-                                    if _date_text(candle.get("trade_date")) == sell_date
-                                ),
-                                -1,
-                            ),
-                            self._scan_execution_order(sell_basis),
-                        )
-                    else:
-                        sell_rank = (sell_index, self._scan_execution_order(sell_basis))
-                    if buy_rank is not None and sell_rank <= buy_rank:
-                        tradable = False
-                        disabled_reason = "卖出执行时点必须晚于买入"
-
-                if tradable and ((buy_price or 0) <= 0 or (sell_price or 0) <= 0):
-                    tradable = False
-                    disabled_reason = "买卖价格不可用"
-
-                if tradable and lot_rule is None:
-                    tradable = False
-                    disabled_reason = "无法根据 board 判断最小交易单位"
-
-                if tradable and buy_price and lot_rule is not None:
-                    raw_quantity = float(trade_config["buy_amount_per_event"]) / buy_price
-                    planned_quantity = self._round_up_lot_quantity(raw_quantity, lot_rule)
-                    if planned_quantity is None:
-                        tradable = False
-                        disabled_reason = "无法计算合法买入数量"
-                    elif not self._is_valid_scan_lot_quantity(planned_quantity, lot_rule):
-                        tradable = False
-                        disabled_reason = f"买入数量不符合交易单位：{lot_rule['label']}"
-                    else:
-                        planned_buy_amount = _round_metric(planned_quantity * buy_price)
-
-                matched_events.append(
-                    {
-                        "event_id": f"{strategy_type}:{target_code}:{signal_date}",
-                        "target_type": strategy_type,
-                        "target_code": target_code,
-                        "target_name": target_payload.get("target_name") or target_code,
-                        "signal_date": signal_date,
-                        "buy_date": buy_date,
-                        "sell_date": sell_date,
-                        "sell_trigger_date": sell_trigger_date,
-                        "sell_reason": sell_reason,
-                        "hit_buy_groups": hit_buy_groups,
-                        "tradable": tradable,
-                        "disabled_reason": disabled_reason,
-                        "board": board,
-                        "lot_rule": lot_rule["label"] if lot_rule else None,
-                        "buy_price": _round_metric(buy_price) if buy_price is not None else None,
-                        "sell_price": _round_metric(sell_price) if sell_price is not None else None,
-                        "planned_quantity": planned_quantity,
-                        "planned_buy_amount": planned_buy_amount,
-                    }
-                )
-                if tradable and sell_rank is not None:
-                    active_sell_rank = sell_rank
-
-        if for_notification and not has_basis_quotes:
-            raise ValueError("通知基准日缺少扫描范围内的行情")
-        matched_events.sort(key=lambda item: (item["signal_date"], item["target_code"], item["event_id"]))
-        return normalized_payload, matched_events
+        return scan.build_market_scan_events(
+            normalized_payload, scan_universe, breadth_by_date, macro_by_date, notification_date=notification_date,
+            size_order=self._round_up_lot_quantity,
+        )
 
     def _get_or_create_market_scan_result(self, payload: dict, owner_user_id: int) -> dict:
         normalized_payload = self._normalize_scan_payload(payload)
@@ -6513,145 +5475,12 @@ class QuantService:
         selected_event_ids: list[str] | None,
         candles_by_target: dict[str, list[dict]],
     ) -> dict:
-        excluded_id_set = {str(item).strip() for item in (excluded_event_ids or []) if str(item).strip()}
-        explicit_selected_id_set = (
-            {str(item).strip() for item in (selected_event_ids or []) if str(item).strip()}
-            if not use_all_events
-            else None
+        return scan.simulate_market_scan_backtest(
+            normalized_payload=normalized_payload, matched_events=matched_events,
+            use_all_events=use_all_events, excluded_event_ids=excluded_event_ids,
+            selected_event_ids=selected_event_ids, candles_by_target=candles_by_target,
+            session_dates=MarketCalendarService().cn_stock_session_dates,
         )
-        candidate_execution_events: list[dict] = []
-        execution_events: list[dict] = []
-        output_events: list[dict] = []
-        trade_config = normalized_payload["scan_trade_config"]
-        initial_capital = float(trade_config["initial_capital"])
-
-        for event in matched_events:
-            event_copy = dict(event)
-            default_selected = bool(event_copy.get("tradable")) and event_copy["event_id"] not in excluded_id_set
-            is_selected = default_selected if use_all_events else event_copy["event_id"] in (explicit_selected_id_set or set())
-            event_copy["selected"] = is_selected
-            event_copy["executed"] = False
-            event_copy["skip_reason"] = None
-            event_copy["actual_quantity"] = None
-            event_copy["actual_buy_amount"] = None
-            event_copy["actual_sell_amount"] = None
-            event_copy["pnl_amount"] = None
-            event_copy["return_pct"] = None
-            output_events.append(event_copy)
-            if is_selected and event_copy.get("tradable"):
-                candidate_execution_events.append(event_copy)
-
-        candidate_execution_events.sort(
-            key=lambda item: (
-                item["buy_date"],
-                self._scan_execution_order(normalized_payload["scan_trade_config"]["buy_price_basis"]),
-                item["target_code"],
-                item["event_id"],
-            )
-        )
-        active_sell_rank_by_target: dict[str, tuple[str, int]] = {}
-        for event in candidate_execution_events:
-            target_code = str(event.get("target_code") or "")
-            buy_date = str(event.get("buy_date") or "")
-            sell_date = str(event.get("sell_date") or "")
-            if not target_code or not buy_date or not sell_date:
-                event["skip_reason"] = "invalid_trade_plan"
-                continue
-            buy_rank = (buy_date, self._scan_execution_order(normalized_payload["scan_trade_config"]["buy_price_basis"]))
-            signal_rank = (str(event.get("signal_date") or buy_date), 1)
-            sell_basis = (
-                "close"
-                if str(event.get("sell_reason") or "") == "fallback_end"
-                else str(normalized_payload["scan_trade_config"]["sell_price_basis"])
-            )
-            sell_rank = (sell_date, self._scan_execution_order(sell_basis))
-            if sell_rank <= buy_rank:
-                event["skip_reason"] = "invalid_trade_plan"
-                continue
-            if self._scan_event_is_during_open_position(
-                signal_rank=signal_rank,
-                buy_rank=buy_rank,
-                active_sell_rank=active_sell_rank_by_target.get(target_code),
-            ):
-                event["skip_reason"] = "duplicate_open_position"
-                continue
-            execution_events.append(event)
-            active_sell_rank_by_target[target_code] = sell_rank
-
-        # 扫描仅支持境内股票与 ETF。盘中已清仓的事件无需检查跨日行情。
-        overnight = [event for event in execution_events if event["buy_date"] < event["sell_date"]]
-        sessions = set()
-        if overnight:
-            sessions = MarketCalendarService().cn_stock_session_dates(
-                date.fromisoformat(min(event["buy_date"] for event in overnight)),
-                date.fromisoformat(max(event["sell_date"] for event in overnight)),
-            )
-        fills, balances = simulate_portfolio(
-            execution_events,
-            trade_config,
-            candles_by_target,
-            sessions,
-            cash_tolerance=OPTIMIZATION_TOLERANCE,
-        )
-        for event in execution_events:
-            event.update(fills[event["event_id"]])
-
-        points: list[dict] = []
-        peak_nav = initial_capital
-        max_drawdown_pct = 0.0
-        for trade_date, cash, position_value in balances:
-            nav = cash + position_value
-            position_pct = max(min((position_value / nav) if nav > 0 else 0.0, 1.0), 0.0)
-            points.append(
-                {
-                    "trade_date": trade_date,
-                    "nav": nav / initial_capital if initial_capital > 0 else 0.0,
-                    "benchmark_nav": None,
-                    "signal": None,
-                    "close_price": None,
-                    "position_value": _round_metric(position_value),
-                    "position_pct": position_pct,
-                    "position_bucket": _position_bucket(position_pct),
-                }
-            )
-            peak_nav = max(peak_nav, nav)
-            if peak_nav > 0:
-                max_drawdown_pct = max(max_drawdown_pct, (peak_nav - nav) / peak_nav * 100)
-
-        normalized_last_nav = points[-1]["nav"] if points else 1.0
-        cumulative_return_pct = (normalized_last_nav - 1) * 100 if points else 0.0
-        if len(points) >= 2:
-            start_dt = date.fromisoformat(points[0]["trade_date"])
-            end_dt = date.fromisoformat(points[-1]["trade_date"])
-            days_span = max((end_dt - start_dt).days, 0)
-            if days_span > 0 and normalized_last_nav > 0:
-                annualized_return_pct = ((normalized_last_nav ** (365 / days_span)) - 1) * 100
-            else:
-                annualized_return_pct = cumulative_return_pct
-        else:
-            annualized_return_pct = cumulative_return_pct if points else 0.0
-
-        executed_event_count = sum(1 for event in output_events if event.get("executed"))
-        skipped_event_count = sum(
-            1
-            for event in output_events
-            if event.get("selected") and event.get("tradable") and not event.get("executed")
-        )
-
-        return {
-            "matched_events": output_events,
-            "cumulative_return_pct": cumulative_return_pct,
-            "annualized_return_pct": annualized_return_pct,
-            "max_drawdown_pct": max_drawdown_pct,
-            "points": points,
-            "summary": {
-                "matched_event_count": len(matched_events),
-                "tradable_event_count": sum(1 for event in matched_events if event.get("tradable")),
-                "selected_event_count": sum(1 for event in output_events if event.get("selected")),
-                "executed_event_count": executed_event_count,
-                "skipped_event_count": skipped_event_count,
-            },
-        }
 
     def preview_market_scan(self, payload: dict, owner_user_id: int, page: int = 1, page_size: int = SCAN_EVENT_PAGE_SIZE) -> dict:
         scan_result = self._get_or_create_market_scan_result(payload, owner_user_id)
@@ -6793,252 +5622,6 @@ class QuantService:
             "points": result["points"],
             "summary": result["summary"],
         }
-
-    def _normalize_rule_groups(self, raw_groups: object, allowed_keys: list[str]) -> list[dict]:
-        if not isinstance(raw_groups, list):
-            return []
-
-        allowed_key_set = set(allowed_keys)
-        allowed_tracks = {"boll-upper", "boll-middle", "boll-lower"}
-        normalized_groups: list[dict] = []
-
-        for raw_group in raw_groups:
-            if not isinstance(raw_group, dict):
-                continue
-            raw_conditions = raw_group.get("conditions")
-            if not isinstance(raw_conditions, list):
-                continue
-
-            conditions: list[dict] = []
-            for raw_condition in raw_conditions:
-                if not isinstance(raw_condition, dict):
-                    continue
-                condition_type = str(raw_condition.get("type", "")).strip()
-                operator = str(raw_condition.get("operator", "")).strip()
-                if operator not in {"gt", "gte", "lt", "lte", "episode_start"}:
-                    continue
-
-                if condition_type == "numeric":
-                    field = str(raw_condition.get("field", "")).strip()
-                    value = _normalize_threshold(raw_condition.get("value"))
-                    if field not in allowed_key_set or value is None:
-                        continue
-                    conditions.append(
-                        {
-                            "type": "numeric",
-                            "field": field,
-                            "operator": operator,
-                            "value": value,
-                        }
-                    )
-                    continue
-
-                if condition_type == "boll":
-                    if operator == "episode_start":
-                        continue
-                    mode = str(raw_condition.get("mode", "")).strip()
-                    track = str(raw_condition.get("track", "")).strip()
-                    if mode not in {"close", "intraday"} or track not in allowed_tracks:
-                        continue
-                    conditions.append(
-                        {
-                            "type": "boll",
-                            "mode": mode,
-                            "operator": operator,
-                            "track": track,
-                        }
-                    )
-
-            if conditions:
-                normalized_groups.append({"conditions": conditions})
-
-        return normalized_groups
-
-    def _legacy_filters_to_rule_groups(self, filters: object, boll_filter: object, allowed_keys: list[str]) -> list[dict]:
-        if not isinstance(filters, dict):
-            filters = {}
-        if not isinstance(boll_filter, dict):
-            boll_filter = {}
-
-        allowed_key_set = set(allowed_keys)
-        allowed_tracks = {"boll-upper", "boll-middle", "boll-lower"}
-        conditions: list[dict] = []
-
-        for key, threshold in filters.items():
-            if key not in allowed_key_set or not isinstance(threshold, dict):
-                continue
-            gt_value = _normalize_threshold(threshold.get("gt"))
-            lt_value = _normalize_threshold(threshold.get("lt"))
-            if gt_value is not None:
-                conditions.append({"type": "numeric", "field": key, "operator": "gt", "value": gt_value})
-            if lt_value is not None:
-                conditions.append({"type": "numeric", "field": key, "operator": "lt", "value": lt_value})
-
-        for operator, key_name in (("gt", "gt"), ("lt", "lt")):
-            track = boll_filter.get(key_name)
-            if track in allowed_tracks:
-                conditions.append({"type": "boll", "mode": "close", "operator": operator, "track": track})
-
-        for operator, key_name in (("gt", "intraday_gt"), ("lt", "intraday_lt")):
-            track = boll_filter.get(key_name)
-            if track in allowed_tracks:
-                conditions.append({"type": "boll", "mode": "intraday", "operator": operator, "track": track})
-
-        return [{"conditions": conditions}] if conditions else []
-
-    def _get_rule_groups(self, strategy: QuantStrategyConfig, color: str, allowed_keys: list[str]) -> list[dict]:
-        raw_groups = getattr(strategy, f"{color}_filter_groups", None)
-        if isinstance(raw_groups, list) and raw_groups:
-            return self._normalize_rule_groups(raw_groups, allowed_keys)
-        filters = getattr(strategy, f"{color}_filters", None)
-        boll_filter = getattr(strategy, f"{color}_boll_filter", None)
-        return self._legacy_filters_to_rule_groups(filters, boll_filter, allowed_keys)
-
-    def _payload_contains_vix_rules(self, payload: dict) -> bool:
-        for color in ("blue", "red"):
-            raw_groups = payload.get(f"{color}_filter_groups")
-            if isinstance(raw_groups, list):
-                for raw_group in raw_groups:
-                    if not isinstance(raw_group, dict):
-                        continue
-                    raw_conditions = raw_group.get("conditions")
-                    if not isinstance(raw_conditions, list):
-                        continue
-                    for raw_condition in raw_conditions:
-                        if not isinstance(raw_condition, dict):
-                            continue
-                        if str(raw_condition.get("type", "")).strip() != "numeric":
-                            continue
-                        if str(raw_condition.get("field", "")).strip() in VIX_FILTER_KEYS:
-                            return True
-            raw_filters = payload.get(f"{color}_filters")
-            if isinstance(raw_filters, dict):
-                for key in raw_filters.keys():
-                    if str(key).strip() in VIX_FILTER_KEYS:
-                        return True
-        return False
-
-    def _validate_strategy_payload(self, payload: dict) -> None:
-        strategy_engine = self._normalize_strategy_engine(payload.get("strategy_engine", "snapshot"))
-        strategy_type = str(payload.get("strategy_type", "")).strip()
-        target_market = self._normalize_target_market(payload.get("target_market", "cn"))
-        target_code = str(payload.get("target_code", "")).strip()
-        target_name = str(payload.get("target_name", "")).strip()
-
-        if strategy_engine != "snapshot" or strategy_type != "index":
-            return
-        if not self._payload_contains_vix_rules(payload):
-            return
-        if not self._index_supports_vix(target_code, target_name, target_market):
-            raise ValueError("当前指数不支持 VIX 条件，请先移除 VIX 规则。")
-
-    def _matches_rule_condition(
-        self,
-        snapshot: dict,
-        condition: dict,
-        allowed_keys: list[str],
-        previous_snapshots: list[dict] | None = None,
-    ) -> bool:
-        condition_type = str(condition.get("type", "")).strip()
-        operator = str(condition.get("operator", "")).strip()
-
-        if condition_type == "numeric":
-            field = str(condition.get("field", "")).strip()
-            if field not in allowed_keys:
-                return False
-            value = snapshot["values"].get(field)
-            threshold = _normalize_threshold(condition.get("value"))
-            if value is None or threshold is None:
-                return False
-            if operator == "episode_start":
-                previous_values = [
-                    item.get("values", {}).get(field)
-                    for item in (previous_snapshots or [])[-3:]
-                ]
-                return (
-                    value >= threshold
-                    and len(previous_values) == 3
-                    and all(item is not None and item < threshold for item in previous_values)
-                )
-            if operator == "gt":
-                return value > threshold
-            if operator == "gte":
-                return value >= threshold
-            if operator == "lte":
-                return value <= threshold
-            return value < threshold
-
-        if condition_type == "boll":
-            track = str(condition.get("track", "")).strip()
-            mode = str(condition.get("mode", "")).strip()
-            reference_value = snapshot["values"].get(track)
-            if reference_value is None:
-                return False
-            if mode == "close":
-                close_value = snapshot.get("close")
-                if close_value is None:
-                    return False
-                if operator == "gt":
-                    return close_value > reference_value
-                if operator == "gte":
-                    return close_value >= reference_value
-                if operator == "lte":
-                    return close_value <= reference_value
-                return close_value < reference_value
-            if mode == "intraday":
-                if operator in {"gt", "gte"}:
-                    high_value = snapshot.get("high")
-                    if high_value is None:
-                        return False
-                    return high_value >= reference_value if operator == "gte" else high_value > reference_value
-                low_value = snapshot.get("low")
-                if low_value is None:
-                    return False
-                return low_value <= reference_value if operator == "lte" else low_value < reference_value
-
-        return False
-
-    def _matches_rule_group(
-        self,
-        snapshot: dict,
-        group: dict,
-        allowed_keys: list[str],
-        previous_snapshots: list[dict] | None = None,
-    ) -> bool:
-        conditions = group.get("conditions")
-        if not isinstance(conditions, list) or not conditions:
-            return False
-        return all(
-            self._matches_rule_condition(snapshot, condition, allowed_keys, previous_snapshots)
-            for condition in conditions
-        )
-
-    def _matches_rule_groups(
-        self,
-        snapshot: dict,
-        groups: list[dict],
-        allowed_keys: list[str],
-        previous_snapshots: list[dict] | None = None,
-    ) -> bool:
-        if not groups:
-            return False
-        return any(
-            self._matches_rule_group(snapshot, group, allowed_keys, previous_snapshots)
-            for group in groups
-        )
-
-    def _rule_group_hit_indexes(
-        self,
-        snapshot: dict,
-        groups: list[dict],
-        allowed_keys: list[str],
-        previous_snapshots: list[dict] | None = None,
-    ) -> list[int]:
-        return [
-            group_index + 1
-            for group_index, group in enumerate(groups)
-            if self._matches_rule_group(snapshot, group, allowed_keys, previous_snapshots)
-        ]
 
     def _payload_contains_numeric_rules(self, payload: dict, target_fields: list[str]) -> bool:
         field_set = {str(item).strip() for item in target_fields}
@@ -7250,19 +5833,7 @@ class QuantService:
         blue_groups = self._get_rule_groups(strategy, "blue", allowed_keys)
         red_groups = self._get_rule_groups(strategy, "red", allowed_keys)
 
-        signal_map: dict[str, str] = {}
-        for index, snapshot in enumerate(snapshots):
-            previous_snapshots = snapshots[max(0, index - 3):index]
-            is_blue = self._matches_rule_groups(snapshot, blue_groups, allowed_keys, previous_snapshots)
-            is_red = self._matches_rule_groups(snapshot, red_groups, allowed_keys, previous_snapshots)
-
-            if is_blue and is_red:
-                signal_map[snapshot["trade_date"]] = "purple"
-            elif is_blue:
-                signal_map[snapshot["trade_date"]] = "blue"
-            elif is_red:
-                signal_map[snapshot["trade_date"]] = "red"
-        return signal_map
+        return rules.snapshot_signals(snapshots, blue_groups, red_groups, allowed_keys)
 
     @staticmethod
     def _highlight_band(
@@ -8159,163 +6730,6 @@ class QuantService:
 
         initial_close = float(filtered_prices[0]["close"]) if filtered_prices else 1.0
         return filtered_prices, signal_map, pending_actions, initial_close
-
-    def _simulate_equity_curve(
-        self,
-        *,
-        filtered_prices: list[dict],
-        signal_map: dict[str, str],
-        pending_actions: dict[str, str],
-        initial_close: float,
-        buy_ratio: float,
-        sell_ratio: float,
-        execution_price_mode: str,
-        include_signals: bool,
-    ) -> dict:
-        if not filtered_prices:
-            return {
-                "cumulative_return_pct": 0.0,
-                "annualized_return_pct": 0.0,
-                "max_drawdown_pct": 0.0,
-                "points": [],
-            }
-
-        cash = 1.0
-        shares = 0.0
-        points: list[dict] = []
-
-        for row in filtered_prices:
-            trade_date = _date_text(row["trade_date"])
-            action = pending_actions.get(trade_date)
-            if execution_price_mode == "next_open":
-                exec_price = float(row["open"])
-            elif execution_price_mode == "next_close":
-                exec_price = float(row["close"])
-            elif execution_price_mode == "next_best":
-                exec_price = float(row["low"] if action == "buy" else row["high"])
-            else:
-                exec_price = float(row["open"])
-
-            if action == "buy" and exec_price > 0:
-                nav_before_trade = cash + shares * exec_price
-                current_position_ratio = (shares * exec_price / nav_before_trade) if nav_before_trade > 0 else 0.0
-                delta_ratio = max(min(1.0 - current_position_ratio, buy_ratio), 0.0)
-                invest_cash = min(cash, nav_before_trade * delta_ratio)
-                if invest_cash > 0:
-                    shares += invest_cash / exec_price
-                    cash -= invest_cash
-            elif action == "sell" and exec_price > 0:
-                nav_before_trade = cash + shares * exec_price
-                current_position_ratio = (shares * exec_price / nav_before_trade) if nav_before_trade > 0 else 0.0
-                delta_ratio = max(min(current_position_ratio, sell_ratio), 0.0)
-                sell_value = nav_before_trade * delta_ratio
-                sell_shares = min(shares, sell_value / exec_price) if exec_price > 0 else 0.0
-                if sell_shares > 0:
-                    shares -= sell_shares
-                    cash += sell_shares * exec_price
-
-            close_price = float(row["close"])
-            position_value = shares * close_price
-            nav = cash + position_value
-            benchmark_nav = close_price / initial_close if initial_close else None
-            position_pct = max(min((position_value / nav) if nav > 0 else 0.0, 1.0), 0.0)
-            points.append(
-                {
-                    "trade_date": row["trade_date"],
-                    "nav": nav,
-                    "benchmark_nav": benchmark_nav,
-                    "signal": signal_map.get(trade_date) if include_signals else None,
-                    "close_price": close_price,
-                    "position_value": position_value,
-                    "position_pct": position_pct,
-                    "position_bucket": _position_bucket(position_pct),
-                }
-            )
-
-        cumulative_return_pct = (points[-1]["nav"] - 1) * 100 if points else 0.0
-        peak_nav = 0.0
-        max_drawdown_pct = 0.0
-        for point in points:
-            nav = float(point["nav"])
-            peak_nav = max(peak_nav, nav)
-            if peak_nav > 0:
-                drawdown_pct = (peak_nav - nav) / peak_nav * 100
-                max_drawdown_pct = max(max_drawdown_pct, drawdown_pct)
-
-        start_dt = filtered_prices[0]["trade_date"]
-        end_dt = filtered_prices[-1]["trade_date"]
-        days_span = max((end_dt - start_dt).days, 0)
-        if points and days_span > 0 and points[-1]["nav"] > 0:
-            annualized_return_pct = ((points[-1]["nav"] ** (365 / days_span)) - 1) * 100
-        else:
-            annualized_return_pct = cumulative_return_pct if points else 0.0
-
-        return {
-            "cumulative_return_pct": cumulative_return_pct,
-            "annualized_return_pct": annualized_return_pct,
-            "max_drawdown_pct": max_drawdown_pct,
-            "points": points,
-        }
-
-    def _optimize_position_pairs(
-        self,
-        *,
-        filtered_prices: list[dict],
-        signal_map: dict[str, str],
-        pending_actions: dict[str, str],
-        initial_close: float,
-        execution_price_mode: str,
-    ) -> dict:
-        max_total_return_value: float | None = None
-        min_drawdown_value: float | None = None
-        max_total_return_pairs: list[dict] = []
-        min_drawdown_pairs: list[dict] = []
-
-        for buy_ratio in BUY_POSITION_SEARCH_RATIOS:
-            for sell_ratio in SELL_POSITION_SEARCH_RATIOS:
-                result = self._simulate_equity_curve(
-                    filtered_prices=filtered_prices,
-                    signal_map=signal_map,
-                    pending_actions=pending_actions,
-                    initial_close=initial_close,
-                    buy_ratio=buy_ratio,
-                    sell_ratio=sell_ratio,
-                    execution_price_mode=execution_price_mode,
-                    include_signals=False,
-                )
-                if not result["points"]:
-                    continue
-
-                pair = {
-                    "buy_position_pct": _round_metric(buy_ratio),
-                    "sell_position_pct": _round_metric(sell_ratio),
-                    "cumulative_return_pct": _round_metric(result["cumulative_return_pct"]),
-                }
-                total_return = float(result["cumulative_return_pct"])
-                drawdown = float(result["max_drawdown_pct"])
-
-                if max_total_return_value is None or total_return > max_total_return_value + OPTIMIZATION_TOLERANCE:
-                    max_total_return_value = total_return
-                    max_total_return_pairs = [pair]
-                elif abs(total_return - max_total_return_value) <= OPTIMIZATION_TOLERANCE:
-                    max_total_return_pairs.append(pair)
-
-                if min_drawdown_value is None or drawdown < min_drawdown_value - OPTIMIZATION_TOLERANCE:
-                    min_drawdown_value = drawdown
-                    min_drawdown_pairs = [pair]
-                elif abs(drawdown - min_drawdown_value) <= OPTIMIZATION_TOLERANCE:
-                    min_drawdown_pairs.append(pair)
-
-        return {
-            "max_total_return": {
-                "value_pct": _round_metric(max_total_return_value or 0.0),
-                "combinations": max_total_return_pairs,
-            },
-            "min_drawdown": {
-                "value_pct": _round_metric(min_drawdown_value or 0.0),
-                "combinations": min_drawdown_pairs,
-            },
-        }
 
     @staticmethod
     def _empty_option_trade_result(template: dict | None = None) -> dict:
