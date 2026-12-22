@@ -54,10 +54,10 @@ def test_crash_before_publish_and_frozen_plan(service, monkeypatch):
         assert TaskService(other).enqueue_due_task_runs() == []
     task = db.get(Task, 1)
     task.schedule_time = "18:00"
-    task.config_json = {"collector_key": "stock_daily"}
+    task.config_json = {"collector_key": "stock_exchange_official_daily"}
     db.commit()
     [(sent, mid, queue)] = published(service)
-    assert sent == rid and queue == "fit-long"
+    assert sent == rid and queue == "fit-collections"
     assert not published(service)
     calls = []
     monkeypatch.setattr("app.services.task_service.run_daily_collection_request",
@@ -155,7 +155,7 @@ def test_recovery_of_missed_slot_once_and_never_rewrites_day(service, monkeypatc
     reconcile(service)
     reconcile(service)
     [(rid, mid, queue)] = published(service)
-    assert queue == "fit-long"
+    assert queue == "fit-recovery"
     calls = []
     monkeypatch.setattr("app.services.scheduled_backfill.execute_backfill",
                         lambda svc, task, target: calls.append(target) or "verified")

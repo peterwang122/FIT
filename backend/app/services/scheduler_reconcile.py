@@ -6,7 +6,7 @@ from sqlalchemy import or_, select, update
 
 from app.models.scheduled_task import ScheduledTask as Task
 from app.models.scheduled_task_run import ScheduledTaskRun as Run
-from app.workers.queues import LONG_QUEUE
+from app.workers.queues import RECOVERY_QUEUE
 from app.services.scheduler_plan import make_run, scheduled_key, slot_day, version
 
 logger = logging.getLogger(__name__)
@@ -132,15 +132,11 @@ def _repair(service, run, now):
         run.recover_at = now + timedelta(minutes=5)
         return
     run.recover_at = None
-    if db.scalar(select(Run.id).where(
-        Run.scheduled_task_id == task.id, Run.target_date == run.target_date,
-        Run.status == "success", Run.id > run.id,
-    ).limit(1)):
-        run.summary += "。同一目标日已有后续成功记录，跳过自动补采。"
-        return
+    # A later success can pass weaker checks than the frozen day's repair probes.
+    # execute_backfill verifies committed rows before making any upstream request.
     db.add(Run(scheduled_task_id=task.id, trigger_type="recovery", recovery_of_id=run.id,
                run_key=f"r:{run.id}", scheduled_for=run.scheduled_for, target_date=run.target_date,
-               plan=run.plan, queue_name=LONG_QUEUE, status="queued", delivery_state="pending",
+               plan=run.plan, queue_name=RECOVERY_QUEUE, status="queued", delivery_state="pending",
                next_attempt_at=now, publish_count=0, attempt_count=0, deadline_at=now + DAY,
                summary=f"复核原运行 #{run.id}，仅在缺失时补采", error_message=""))
 

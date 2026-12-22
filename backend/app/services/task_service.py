@@ -49,7 +49,7 @@ class TaskRunSkipped(RuntimeError):
 
 
 class TaskRunSourcePending(TaskRunSkipped):
-    """The source was not ready by its final poll. Permit a verified repair."""
+    """The source or another writer is still pending. Permit a verified repair."""
 
 
 class TaskRunPartial(RuntimeError):
@@ -2956,9 +2956,11 @@ class TaskService:
             ) from exc
 
         if str(result.get("status") or "").strip().lower() == "deduplicated":
-            raise TaskRunSkipped(
+            # A busy lock says nothing about the other writer's eventual commit.
+            # offer_repair limits rechecks to recoverable schedules with a frozen date.
+            raise TaskRunSourcePending(
                 f"{label}已有同类型采集正在运行，本次重复请求已跳过，"
-                "不会重复访问上游或重复写入数据。"
+                "目标日数据是否完整仍待核验。"
             )
 
         upstream_status = str(result.get("upstream_status", result.get("status", "ok"))).upper()

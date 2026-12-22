@@ -1,7 +1,7 @@
 from datetime import date, datetime
 
 import httpx
-from celery.result import AsyncResult
+from celery import Task
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -43,12 +43,14 @@ from app.schemas.stock import (
 )
 from app.services.quant_service import QuantService
 from app.services.stock_service import StockService
-from app.services.task_idempotency_service import TaskIdempotencyService
+from app.services.task_idempotency_service import (
+    CollectDispatchUnconfirmed,
+    CollectRequestConflict,
+    TaskIdempotencyService,
+)
 from app.tasks.collector import collect_stock_data, collect_stock_hfq_data, run_forex_collection_request
-from app.workers.celery_app import celery_app
 
 router = APIRouter()
-ACTIVE_COLLECT_TASK_STATES = {"PENDING", "RECEIVED", "STARTED", "RETRY", "PROGRESS"}
 
 
 def _serialize_task_result(value):
@@ -66,21 +68,6 @@ def _serialize_task_result(value):
     if isinstance(value, (list, tuple, set)):
         return [_serialize_task_result(item) for item in value]
     return str(value)
-
-
-def _get_reusable_collect_task_id(idempotency_service: TaskIdempotencyService, idempotency_key: str | None) -> str | None:
-    if not idempotency_key:
-        return None
-    existing_task_id = idempotency_service.get_existing_task_id(idempotency_key)
-    if not existing_task_id:
-        return None
-
-    state = AsyncResult(existing_task_id, app=celery_app).state
-    if state in ACTIVE_COLLECT_TASK_STATES:
-        return existing_task_id
-
-    idempotency_service.clear_task_id(idempotency_key)
-    return None
 
 
 @router.get("/db-status", response_model=ApiResponse[DbStatusResponse])
@@ -593,65 +580,79 @@ def get_kline(
     return ApiResponse(data=[StockCandle.model_validate(row) for row in rows])
 
 
+def _submit_collect_task(
+    task: Task,
+    user_id: int,
+    payload: CollectTaskPayload | HfqCollectTaskPayload,
+    idempotency_key: str | None,
+):
+    if idempotency_key is not None and not idempotency_key.strip():
+        raise HTTPException(status_code=422, detail="Idempotency-Key 不能为空")
+    code = payload.ts_code.strip().upper()
+    if not code:
+        raise HTTPException(status_code=422, detail="股票代码不能为空")
+    if payload.start_date and payload.end_date and payload.start_date > payload.end_date:
+        raise HTTPException(status_code=422, detail="开始日期不能晚于结束日期")
+    code_field = "stock_code" if task is collect_stock_hfq_data else "ts_code"
+    kwargs = {
+        code_field: code,
+        "start_date": payload.start_date.isoformat() if payload.start_date else None,
+        "end_date": payload.end_date.isoformat() if payload.end_date else None,
+    }
+    try:
+        return ApiResponse(data=TaskIdempotencyService(user_id, task).submit(idempotency_key, kwargs))
+    except CollectRequestConflict as exc:
+        raise HTTPException(status_code=409, detail="同一请求键对应的采集参数不同") from exc
+    except (RedisError, CollectDispatchUnconfirmed) as exc:
+        task_id = exc.task_id if isinstance(exc, CollectDispatchUnconfirmed) else None
+        detail = "暂时无法确认采集任务投递状态"
+        if idempotency_key:
+            detail += "，请稍后使用原请求键重试"
+        raise HTTPException(
+            status_code=503, detail=detail, headers={"X-Task-ID": task_id} if task_id else None,
+        ) from exc
+
+
 @router.post("/collect", response_model=ApiResponse[dict])
-def submit_collect_task(payload: CollectTaskPayload, idempotency_key: str | None = Header(default=None)):
-    idempotency_service = TaskIdempotencyService()
-    existing_task_id = _get_reusable_collect_task_id(idempotency_service, idempotency_key)
-    if existing_task_id:
-        return ApiResponse(data={"task_id": existing_task_id, "status": "deduplicated"})
-
-    task = collect_stock_data.delay(
-        ts_code=payload.ts_code,
-        start_date=payload.start_date.isoformat() if payload.start_date else None,
-        end_date=payload.end_date.isoformat() if payload.end_date else None,
-    )
-
-    if idempotency_key:
-        idempotency_service.bind_task_id(idempotency_key, task.id)
-
-    return ApiResponse(data={"task_id": task.id, "status": "submitted"})
+def submit_collect_task(
+    payload: CollectTaskPayload,
+    idempotency_key: str | None = Header(default=None, max_length=128),
+    current_user: User = Depends(get_current_user),
+):
+    return _submit_collect_task(collect_stock_data, current_user.id, payload, idempotency_key)
 
 
 @router.post("/hfq-collect", response_model=ApiResponse[dict])
-def submit_hfq_collect_task(payload: HfqCollectTaskPayload, idempotency_key: str | None = Header(default=None)):
-    idempotency_service = TaskIdempotencyService()
-    existing_task_id = _get_reusable_collect_task_id(idempotency_service, idempotency_key)
-    if existing_task_id:
-        return ApiResponse(data={"task_id": existing_task_id, "status": "deduplicated"})
+def submit_hfq_collect_task(
+    payload: HfqCollectTaskPayload,
+    idempotency_key: str | None = Header(default=None, max_length=128),
+    current_user: User = Depends(get_current_user),
+):
+    return _submit_collect_task(collect_stock_hfq_data, current_user.id, payload, idempotency_key)
 
-    task = collect_stock_hfq_data.delay(
-        stock_code=payload.ts_code,
-        start_date=payload.start_date.isoformat() if payload.start_date else None,
-        end_date=payload.end_date.isoformat() if payload.end_date else None,
-    )
 
-    if idempotency_key:
-        idempotency_service.bind_task_id(idempotency_key, task.id)
-
-    return ApiResponse(data={"task_id": task.id, "status": "submitted"})
+def _collect_task_status(task: Task, user_id: int, task_id: str):
+    try:
+        if not TaskIdempotencyService(user_id, task).owns(task_id):
+            raise HTTPException(status_code=404, detail="采集任务不存在或已过期")
+        result = task.AsyncResult(task_id)
+        return ApiResponse(
+            data={
+                "task_id": task_id,
+                "state": result.state,
+                "result": _serialize_task_result(result.result) if result.ready() else None,
+                "traceback": result.traceback if result.failed() else None,
+            }
+        )
+    except RedisError as exc:
+        raise HTTPException(status_code=503, detail="暂时无法读取采集状态") from exc
 
 
 @router.get("/collect/{task_id}", response_model=ApiResponse[dict])
-def collect_task_status(task_id: str):
-    result = AsyncResult(task_id, app=celery_app)
-    return ApiResponse(
-        data={
-            "task_id": task_id,
-            "state": result.state,
-            "result": _serialize_task_result(result.result) if result.ready() else None,
-            "traceback": result.traceback if result.failed() else None,
-        }
-    )
+def collect_task_status(task_id: str, current_user: User = Depends(get_current_user)):
+    return _collect_task_status(collect_stock_data, current_user.id, task_id)
 
 
 @router.get("/hfq-collect/{task_id}", response_model=ApiResponse[dict])
-def hfq_collect_task_status(task_id: str):
-    result = AsyncResult(task_id, app=celery_app)
-    return ApiResponse(
-        data={
-            "task_id": task_id,
-            "state": result.state,
-            "result": _serialize_task_result(result.result) if result.ready() else None,
-            "traceback": result.traceback if result.failed() else None,
-        }
-    )
+def hfq_collect_task_status(task_id: str, current_user: User = Depends(get_current_user)):
+    return _collect_task_status(collect_stock_hfq_data, current_user.id, task_id)

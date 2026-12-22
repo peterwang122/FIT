@@ -2094,19 +2094,19 @@ function handleIndexSelect(event: Event) {
 function selectUsPutCallMetric(key: UsPutCallMetricKey) {
   activeUsPutCallKey.value = key
   rememberSubPanelControl({ usPutCallMetric: key })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCnOptionPutCallMetric(key: CnOptionPutCallMetricKey) {
   activeCnOptionPutCallKey.value = key
   rememberSubPanelControl({ cnOptionPutCallMetric: key })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCnOptionFlowPutCallMetric(key: CnOptionFlowPutCallMetricKey) {
   activeCnOptionFlowPutCallKey.value = key
   rememberSubPanelControl({ cnOptionFlowPutCallMetric: key })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCnOptionExchange(event: Event, panel: 'price' | 'flow' | 'vix') {
@@ -2131,7 +2131,7 @@ function selectCnOptionExchange(event: Event, panel: 'price' | 'flow' | 'vix') {
     activeCnOptionVixSourceKey.value = preferred.source_key
     rememberSubPanelControl({ cnOptionVixSourceKey: preferred.source_key })
   }
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCnOptionProduct(event: Event, panel: 'price' | 'flow' | 'vix') {
@@ -2147,73 +2147,73 @@ function selectCnOptionProduct(event: Event, panel: 'price' | 'flow' | 'vix') {
     activeCnOptionVixSourceKey.value = sourceKey
     rememberSubPanelControl({ cnOptionVixSourceKey: sourceKey })
   }
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCffexNetShortDeltaSource(source: CffexNetShortDeltaSource) {
   activeCffexNetShortDeltaSource.value = source
   rememberSubPanelControl({ cffexNetShortDeltaSource: source })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectCffexNetShortDeltaWindow(window: CffexNetShortDeltaWindow) {
   activeCffexNetShortDeltaWindow.value = window
   rememberSubPanelControl({ cffexNetShortDeltaWindow: window })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectBasisDeltaMetric(metric: BasisDeltaMetricKey) {
   activeBasisDeltaMetric.value = metric
   rememberSubPanelControl({ basisDeltaMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectBasisDeltaWindow(window: BasisDeltaWindow) {
   activeBasisDeltaWindow.value = window
   rememberSubPanelControl({ basisDeltaWindow: window })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectFundPurchaseLimitMetric(metric: FundPurchaseLimitMetricKey) {
   activeFundPurchaseLimitMetric.value = metric
   rememberSubPanelControl({ fundPurchaseLimitMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectEmotionMetric(metric: EmotionMetricKey) {
   activeEmotionMetric.value = metric
   rememberSubPanelControl({ emotionMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectMarginTradingMetric(metric: MarginTradingMetricKey) {
   activeMarginTradingMetric.value = metric
   rememberSubPanelControl({ marginTradingMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectMarginFinancingNetBuySumWindow(window: MarginFinancingNetBuySumWindow) {
   activeMarginFinancingNetBuySumWindow.value = window
   rememberSubPanelControl({ marginFinancingNetBuySumWindow: window })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectTurnoverConcentrationMetric(metric: TurnoverConcentrationMetricKey) {
   activeTurnoverConcentrationMetric.value = metric
   rememberSubPanelControl({ turnoverConcentrationMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectSelfSentimentMetric(metric: SelfSentimentMetricKey) {
   activeSelfSentimentMetric.value = metric
   rememberSubPanelControl({ selfSentimentMetric: metric })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectUsCreditMetric(key: UsCreditMetricKey) {
   activeUsCreditKey.value = key
   rememberSubPanelControl({ usCreditMetric: key })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function selectBasisMetric(key: BasisMetricKey) {
@@ -2222,7 +2222,7 @@ function selectBasisMetric(key: BasisMetricKey) {
   }
   activeBasisKey.value = key
   rememberSubPanelControl({ basisMetric: key })
-  updateAllSeries()
+  requestSeriesUpdate()
 }
 
 function formatMetric(value: number | null | undefined) {
@@ -4226,116 +4226,76 @@ function disposeCharts() {
   usCreditSeries = null
 }
 
-watch(mainCandles, (next, previous) => {
-  const previousVisibleRange = charts.main?.timeScale().getVisibleLogicalRange() ?? null
-  const previousEarliest = String(previous[0]?.time ?? '')
-  updateAllSeries()
-  if ((shouldResetVisibleRange || pendingSymbolRangeReset) && mainCandles.value.length) {
-    applyDefaultVisibleRange()
-    shouldResetVisibleRange = false
-    pendingSymbolRangeReset = false
-    return
-  }
+// A single dashboard response can invalidate many computed series. Batch those
+// changes and panel controls in Vue's post-flush queue, before the next paint.
+// Initial chart creation still writes synchronously in renderCharts().
+const seriesRevision = ref(0)
 
-  const nextEarliest = String(next[0]?.time ?? '')
-  const prependedBars =
-    previousVisibleRange && previousEarliest && nextEarliest && nextEarliest < previousEarliest
-      ? next.filter((item) => String(item.time) < previousEarliest).length
-      : 0
+function requestSeriesUpdate() {
+  seriesRevision.value++
+}
 
-  if (previousVisibleRange && prependedBars > 0) {
-    charts.main?.timeScale().setVisibleLogicalRange({
-      from: previousVisibleRange.from + prependedBars,
-      to: previousVisibleRange.to + prependedBars,
-    })
-  }
-})
+watch(
+  [
+    mainCandles,
+    seriesRevision,
+    overlayMode,
+    bearSwingData,
+    () => props.supportsAuxiliaryPanels && emotionSeriesData.value,
+    () => props.supportsAuxiliaryPanels && breadthSeriesData.value,
+    () => props.supportsAuxiliaryPanels && breadthCountSeriesData.value,
+    () => props.supportsAuxiliaryPanels && cffexNetShortDeltaSeriesData.value,
+    () => props.supportsAuxiliaryPanels && basisDeltaSeriesData.value,
+    () => props.supportsBasisPanel && activeBasisKey.value,
+    () => props.supportsVixPanel && vixSeriesData.value,
+    () => props.supportsUsVixPanel && usVixSeriesData.value,
+    () => props.supportsUsFearGreedPanel && usFearGreedSeriesData.value,
+    () => props.supportsUsHedgeProxyPanel && usHedgeSeriesData.value,
+    () => props.supportsUsPutCallPanel && usPutCallSeriesData.value,
+    () => props.supportsCnOptionPutCallPanel && cnOptionPutCallSeriesData.value,
+    () => props.supportsCnOptionPutCallPanel && cnOptionFlowPutCallSeriesData.value,
+    () => availableCnOptionVixSeries.value.length && cnOptionVixSeriesData.value,
+    () => props.supportsFundPurchaseLimitPanel && fundPurchaseLimitSeriesData.value,
+    () => props.supportsMarginTradingPanel && marginTradingSeriesData.value,
+    () => props.supportsMarginTradingPanel && marginFinancingNetBuySumSeriesData.value,
+    () => props.supportsTurnoverConcentrationPanel && turnoverConcentrationSeriesData.value,
+    () => props.supportsSelfSentimentPanel && selfSentimentSeriesData.value,
+    () => props.supportsUsTreasuryYieldPanel && usTreasurySpread10y2ySeriesData.value,
+    () => props.supportsUsTreasuryYieldPanel && usTreasurySpread10y3mSeriesData.value,
+    () => props.supportsUsCreditSpreadPanel && usCreditSeriesData.value,
+  ],
+  ([next], [previous]) => {
+    if (next === previous) {
+      updateAllSeries()
+      return
+    }
+    const previousVisibleRange = charts.main?.timeScale().getVisibleLogicalRange() ?? null
+    const previousEarliest = String(previous[0]?.time ?? '')
+    updateAllSeries()
+    if ((shouldResetVisibleRange || pendingSymbolRangeReset) && mainCandles.value.length) {
+      applyDefaultVisibleRange()
+      shouldResetVisibleRange = false
+      pendingSymbolRangeReset = false
+      return
+    }
 
-watch(emotionSeriesData, () => {
-  if (props.supportsAuxiliaryPanels) updateAllSeries()
-})
+    const nextEarliest = String(next[0]?.time ?? '')
+    const prependedBars =
+      previousVisibleRange && previousEarliest && nextEarliest && nextEarliest < previousEarliest
+        ? next.filter((item) => String(item.time) < previousEarliest).length
+        : 0
 
-watch(breadthSeriesData, () => {
-  if (props.supportsAuxiliaryPanels) updateAllSeries()
-})
+    if (previousVisibleRange && prependedBars > 0) {
+      charts.main?.timeScale().setVisibleLogicalRange({
+        from: previousVisibleRange.from + prependedBars,
+        to: previousVisibleRange.to + prependedBars,
+      })
+    }
+  },
+  { flush: 'post' },
+)
 
-watch(breadthCountSeriesData, () => {
-  if (props.supportsAuxiliaryPanels) updateAllSeries()
-})
-
-watch(vixSeriesData, () => {
-  if (props.supportsVixPanel) updateAllSeries()
-})
-
-watch(usVixSeriesData, () => {
-  if (props.supportsUsVixPanel) updateAllSeries()
-})
-
-watch(usFearGreedSeriesData, () => {
-  if (props.supportsUsFearGreedPanel) updateAllSeries()
-})
-
-watch(usHedgeSeriesData, () => {
-  if (props.supportsUsHedgeProxyPanel) updateAllSeries()
-})
-
-watch(usPutCallSeriesData, () => {
-  if (props.supportsUsPutCallPanel) updateAllSeries()
-})
-
-watch(cnOptionPutCallSeriesData, () => {
-  if (props.supportsCnOptionPutCallPanel) updateAllSeries()
-  syncHighlightBindings()
-})
-
-watch(cnOptionVixSeriesData, () => {
-  if (availableCnOptionVixSeries.value.length) updateAllSeries()
-})
-
-watch(cnOptionFlowPutCallSeriesData, () => {
-  if (props.supportsCnOptionPutCallPanel) updateAllSeries()
-})
-
-watch(cffexNetShortDeltaSeriesData, () => {
-  if (props.supportsAuxiliaryPanels) updateAllSeries()
-})
-
-watch(basisDeltaSeriesData, () => {
-  if (props.supportsAuxiliaryPanels) updateAllSeries()
-})
-
-watch(fundPurchaseLimitSeriesData, () => {
-  if (props.supportsFundPurchaseLimitPanel) updateAllSeries()
-})
-
-watch(marginTradingSeriesData, () => {
-  if (props.supportsMarginTradingPanel) updateAllSeries()
-})
-
-watch(marginFinancingNetBuySumSeriesData, () => {
-  if (props.supportsMarginTradingPanel) updateAllSeries()
-})
-
-watch(turnoverConcentrationSeriesData, () => {
-  if (props.supportsTurnoverConcentrationPanel) updateAllSeries()
-})
-
-watch(selfSentimentSeriesData, () => {
-  if (props.supportsSelfSentimentPanel) updateAllSeries()
-})
-watch(bearSwingData, () => { updateAllSeries() })
-
-watch(usTreasurySpread10y2ySeriesData, () => {
-  if (props.supportsUsTreasuryYieldPanel) updateAllSeries()
-})
-
-watch(usTreasurySpread10y3mSeriesData, () => {
-  if (props.supportsUsTreasuryYieldPanel) updateAllSeries()
-})
-
-watch(usCreditSeriesData, () => {
-  if (props.supportsUsCreditSpreadPanel) updateAllSeries()
-})
+watch(cnOptionPutCallSeriesData, syncHighlightBindings)
 
 watch(
   () => props.preferenceScope,
@@ -4387,33 +4347,13 @@ watch(
     } else if (activeBasisKey.value !== 'main') {
       activeBasisKey.value = 'adjusted'
     }
-    if (props.supportsBasisPanel) updateAllSeries()
+    if (props.supportsBasisPanel) requestSeriesUpdate()
     syncHighlightBindings()
   },
   { deep: true },
 )
 
-watch(
-  () => activeBasisKey.value,
-  () => {
-    if (props.supportsBasisPanel) updateAllSeries()
-  },
-)
-
-watch(
-  () => props.params,
-  () => {
-    updateAllSeries()
-  },
-  { deep: true },
-)
-
-watch(
-  () => overlayMode.value,
-  () => {
-    updateAllSeries()
-  },
-)
+watch(() => props.params, requestSeriesUpdate, { deep: true })
 
 watch(
   () => props.highlightBands,

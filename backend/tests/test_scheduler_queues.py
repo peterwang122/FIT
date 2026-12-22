@@ -18,9 +18,9 @@ from app.workers.queues import WORKERS, queue_for_task, worker_command
         ("collection", None, "fit-collections"),
         ("collection", "option_minute_daily", "fit-long"),
         ("collection", "exchange_option_daily", "fit-long"),
-        ("collection", "exchange_option_stats_daily", "fit-long"),
+        ("collection", "exchange_option_stats_daily", "fit-collections"),
         ("collection", "stock_exchange_official_daily", "fit-long"),
-        (" COLLECTION ", " Douyin_Coze_Emotion_Daily ", "fit-long"),
+        (" COLLECTION ", " Douyin_Coze_Emotion_Daily ", "fit-window"),
         ("other", "option_minute_daily", "celery"),
     ],
 )
@@ -77,6 +77,8 @@ def test_dev_and_launchd_workers_listen_to_one_queue_each(scripts, monkeypatch):
         "notifications_worker": ("fit-notifications", 1),
         "collections_worker": ("fit-collections", 2),
         "long_worker": ("fit-long", 1),
+        "window_worker": ("fit-window", 1),
+        "recovery_worker": ("fit-recovery", 1),
         "wechat_worker": ("wechat-miniapp", 1),
     }
     assert WORKERS == expected

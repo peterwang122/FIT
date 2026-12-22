@@ -8,16 +8,15 @@ SCHEDULER_QUEUE = "fit-scheduler"
 NOTIFICATIONS_QUEUE = "fit-notifications"
 COLLECTIONS_QUEUE = "fit-collections"
 LONG_QUEUE = "fit-long"
+WINDOW_QUEUE = "fit-window"
+RECOVERY_QUEUE = "fit-recovery"
 WECHAT_QUEUE = "wechat-miniapp"
 
-# Minute history, exchange-wide imports and transcription can occupy a slot for
-# much longer than a single-symbol request. Keep them out of the daily pool.
+# Do not serialize the 19:00–21:00 polling window behind the 18:30 bulk import.
 LONG_COLLECTORS = frozenset({
     "option_minute_daily",
     "exchange_option_daily",
-    "exchange_option_stats_daily",
     "stock_exchange_official_daily",
-    "douyin_coze_emotion_daily",
 })
 
 
@@ -33,6 +32,8 @@ def queue_for_task(task: TaskDefinition) -> str:
         return NOTIFICATIONS_QUEUE
     if kind == "collection":
         key = str((task.config_json or {}).get("collector_key") or "").strip().lower()
+        if key == "douyin_coze_emotion_daily":
+            return WINDOW_QUEUE
         return LONG_QUEUE if key in LONG_COLLECTORS else COLLECTIONS_QUEUE
     return DEFAULT_QUEUE
 
@@ -48,6 +49,8 @@ WORKERS = {
     "notifications_worker": Worker(NOTIFICATIONS_QUEUE, 1),
     "collections_worker": Worker(COLLECTIONS_QUEUE, 2),
     "long_worker": Worker(LONG_QUEUE, 1),
+    "window_worker": Worker(WINDOW_QUEUE, 1),
+    "recovery_worker": Worker(RECOVERY_QUEUE, 1),
     "wechat_worker": Worker(WECHAT_QUEUE, 1),
 }
 

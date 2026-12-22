@@ -64,6 +64,7 @@ const deliveryLabels: Record<TaskDeliveryState, string> = {
 }
 const queueLabels: Record<string, string> = {
   'fit-notifications': '通知队列', 'fit-collections': '普通采集队列', 'fit-long': '长任务队列',
+  'fit-window': '限时采集队列', 'fit-recovery': '补采复核队列',
   'wechat-miniapp': '小程序队列', celery: '默认队列',
 }
 const mailLabels: Record<string, string> = {
