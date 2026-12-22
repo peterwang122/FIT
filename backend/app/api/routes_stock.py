@@ -11,7 +11,8 @@ from app.api.deps.auth import get_current_user, require_non_guest_user
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
-from app.schemas.common import ApiResponse
+from app.schemas.common import ApiResponse, DeletedResult
+from app.schemas.collection import ForexCollectResult, TaskStatusResult, TaskSubmitResult
 from app.schemas.stock import (
     CollectTaskPayload,
     DbStatusResponse,
@@ -284,7 +285,7 @@ def update_quant_strategy(
     return ApiResponse(data=QuantStrategyConfigResponse.model_validate(item))
 
 
-@router.delete("/quant/strategies/{strategy_id}", response_model=ApiResponse[dict])
+@router.delete("/quant/strategies/{strategy_id}", response_model=ApiResponse[DeletedResult])
 def delete_quant_strategy(
     strategy_id: int,
     db: Session = Depends(get_db),
@@ -535,7 +536,7 @@ def get_forex_kline(
     return ApiResponse(data=[StockCandle.model_validate(row) for row in rows])
 
 
-@router.post("/forex/{symbol_code}/collect", response_model=ApiResponse[dict])
+@router.post("/forex/{symbol_code}/collect", response_model=ApiResponse[ForexCollectResult])
 def collect_forex_symbol(symbol_code: str, db: Session = Depends(get_db)):
     service = StockService(db)
     try:
@@ -613,7 +614,7 @@ def _submit_collect_task(
         ) from exc
 
 
-@router.post("/collect", response_model=ApiResponse[dict])
+@router.post("/collect", response_model=ApiResponse[TaskSubmitResult])
 def submit_collect_task(
     payload: CollectTaskPayload,
     idempotency_key: str | None = Header(default=None, max_length=128),
@@ -622,7 +623,7 @@ def submit_collect_task(
     return _submit_collect_task(collect_stock_data, current_user.id, payload, idempotency_key)
 
 
-@router.post("/hfq-collect", response_model=ApiResponse[dict])
+@router.post("/hfq-collect", response_model=ApiResponse[TaskSubmitResult])
 def submit_hfq_collect_task(
     payload: HfqCollectTaskPayload,
     idempotency_key: str | None = Header(default=None, max_length=128),
@@ -648,11 +649,11 @@ def _collect_task_status(task: Task, user_id: int, task_id: str):
         raise HTTPException(status_code=503, detail="暂时无法读取采集状态") from exc
 
 
-@router.get("/collect/{task_id}", response_model=ApiResponse[dict])
+@router.get("/collect/{task_id}", response_model=ApiResponse[TaskStatusResult])
 def collect_task_status(task_id: str, current_user: User = Depends(get_current_user)):
     return _collect_task_status(collect_stock_data, current_user.id, task_id)
 
 
-@router.get("/hfq-collect/{task_id}", response_model=ApiResponse[dict])
+@router.get("/hfq-collect/{task_id}", response_model=ApiResponse[TaskStatusResult])
 def hfq_collect_task_status(task_id: str, current_user: User = Depends(get_current_user)):
     return _collect_task_status(collect_stock_hfq_data, current_user.id, task_id)

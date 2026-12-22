@@ -11,7 +11,9 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.scheduled_task_run import ScheduledTaskRun
 from app.models.user import User
-from app.schemas.common import ApiResponse
+from app.schemas.common import ApiResponse, DeletedResult
+from app.schemas.collection import CollectionOption
+from app.schemas.task import ManualDouyinEmotionResult
 from app.schemas.task import (
     ManualDouyinEmotionPayload,
     RootVisibleStrategyResponse,
@@ -134,7 +136,7 @@ def list_root_visible_strategies(
     return ApiResponse(data=[RootVisibleStrategyResponse.model_validate(item) for item in items])
 
 
-@router.get("/catalog", response_model=ApiResponse[list[dict]])
+@router.get("/catalog", response_model=ApiResponse[list[CollectionOption]])
 def catalog(_: User = Depends(get_current_user)):
     return ApiResponse(data=collection_catalog())
 
@@ -207,7 +209,7 @@ def update_task(
     return ApiResponse(data=ScheduledTaskResponse.model_validate(item))
 
 
-@router.delete("/{task_id}", response_model=ApiResponse[dict])
+@router.delete("/{task_id}", response_model=ApiResponse[DeletedResult])
 def delete_task(task_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     service = TaskService(db)
     try:
@@ -250,7 +252,7 @@ def run_task_now(
     return ApiResponse(data=ScheduledTaskRunResponse.model_validate(item))
 
 
-@router.post("/{task_id}/manual-emotions", response_model=ApiResponse[dict])
+@router.post("/{task_id}/manual-emotions", response_model=ApiResponse[ManualDouyinEmotionResult])
 def save_manual_douyin_emotions(
     task_id: int,
     payload: ManualDouyinEmotionPayload,

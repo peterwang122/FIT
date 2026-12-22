@@ -1,3 +1,4 @@
+import type { DeletedResult } from '../types/api.generated'
 import { http } from './client'
 import type {
   DbStatus,
@@ -298,7 +299,7 @@ export async function updateQuantStrategy(strategyId: number, payload: QuantStra
 }
 
 export async function deleteQuantStrategy(strategyId: number) {
-  const { data } = await http.delete<ApiResponse<{ id: number; status: string }>>(
+  const { data } = await http.delete<ApiResponse<DeletedResult>>(
     `/stocks/quant/strategies/${strategyId}`,
   )
   return data.data

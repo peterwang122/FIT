@@ -1,45 +1,8 @@
 import { http } from './client'
 
-type QualityStatus = 'complete' | 'incomplete' | 'unverified' | 'missing'
+import type { QualityCheck, QualityHistory } from '../types/api.generated'
 
-export interface QualitySource {
-  key: string
-  label: string
-  kind: 'raw' | 'vix' | 'daily'
-  status: QualityStatus
-  actual_date: string | null
-  available_at: string | null
-  updated_at: string | null
-  expected: number | null
-  actual: number
-  expected_contracts: number | null
-  complete_contracts: number | null
-  gaps: { contract: string; missing: number | null; ranges: string[]; reason: string }[]
-  note: string
-  resolved_by_id: number | null
-}
-
-export interface QualityCheck {
-  id: number
-  task_id: number
-  task_name: string
-  collector_key: string
-  run_id: number | null
-  run_status: string | null
-  recovery_of_id: number | null
-  recheck_of_id: number | null
-  target_date: string
-  checked_at: string
-  origin: 'run' | 'recovery' | 'recheck' | 'replay' | 'close'
-  rule_version: string
-  status: QualityStatus
-  upstream_partial: boolean
-  source_count: number
-  complete_sources: number
-  gap_count: number
-  resolved_by_id: number | null
-  sources?: QualitySource[] | null
-}
+export type { QualityCheck, QualitySource } from '../types/api.generated'
 
 interface ApiResponse<T> {
   code: number
@@ -48,7 +11,7 @@ interface ApiResponse<T> {
 }
 
 export async function fetchQualityHistory(targetDate: string, beforeId?: number, signal?: AbortSignal) {
-  const { data } = await http.get<ApiResponse<{ items: QualityCheck[]; has_more: boolean }>>('/tasks/quality', {
+  const { data } = await http.get<ApiResponse<QualityHistory>>('/tasks/quality', {
     params: { limit: 20, target_date: targetDate || undefined, before_id: beforeId },
     signal,
   })

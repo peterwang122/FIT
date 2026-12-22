@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.schemas.common import ApiResponse
+from app.schemas.macro import BankLiquidityDashboard, MacroDashboard, MacroEvidenceResponse
 from app.services.macro_service import MacroService
 from app.schemas.market_regime import MarketRegimeResponse, RegimeIndex
 from app.services.market_regime_service import get_market_regime
@@ -14,7 +15,7 @@ from app.services.market_regime_research import read_observations, select_macro,
 router = APIRouter()
 
 
-@router.get("/market-regime/macro-evidence", response_model=ApiResponse[dict])
+@router.get("/market-regime/macro-evidence", response_model=ApiResponse[MacroEvidenceResponse])
 def get_market_regime_macro_evidence(
     as_of_at: datetime = Query(..., description="上海时间的已知数据截止时点"),
     db: Session = Depends(get_db),
@@ -50,7 +51,7 @@ def get_market_regime_dashboard(
     return ApiResponse(data=payload)
 
 
-@router.get("/dashboard", response_model=ApiResponse[dict])
+@router.get("/dashboard", response_model=ApiResponse[MacroDashboard])
 def get_macro_dashboard(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
@@ -65,7 +66,7 @@ def get_macro_dashboard(
     return ApiResponse(data=payload)
 
 
-@router.get("/bank-liquidity", response_model=ApiResponse[dict])
+@router.get("/bank-liquidity", response_model=ApiResponse[BankLiquidityDashboard])
 def get_bank_liquidity_dashboard(
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),

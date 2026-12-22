@@ -433,28 +433,7 @@ export interface StockMeta {
   column_mapping: Record<string, string>
 }
 
-export interface TaskSubmitResult {
-  task_id: string
-  status: string
-}
-
-export interface TaskStatusResult {
-  task_id: string
-  state: string
-  result: Record<string, unknown> | null
-}
-
-export interface ForexCollectResult {
-  status: string
-  symbol_code: string
-  symbol_name: string | null
-  refresh_mode?: string
-  rows_fetched: number
-  upserted_rows: number
-  earliest_trade_date: string | null
-  latest_trade_date: string | null
-  upstream_response?: Record<string, unknown>
-}
+export type { TaskSubmitResult, TaskStatusResult, ForexCollectResult } from './api.generated'
 
 export interface DbStatus {
   connected: boolean

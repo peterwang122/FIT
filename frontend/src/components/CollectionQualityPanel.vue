@@ -50,7 +50,7 @@ const sources = computed(() => {
   })
 })
 
-function timestamp(value: string | null) {
+function timestamp(value: string | null | undefined) {
   return value?.replace('T', ' ').replace(/\.\d+/, '') || '未确认'
 }
 

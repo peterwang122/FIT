@@ -35,12 +35,15 @@ class TaskTogglePayload(BaseModel):
     enabled: bool
 
 
-class ManualDouyinEmotionPayload(BaseModel):
-    emotion_date: date
+class DouyinEmotionValues(BaseModel):
     sz50_emotion: float = Field(ge=0, le=100)
     hs300_emotion: float = Field(ge=0, le=100)
     zz500_emotion: float = Field(ge=0, le=100)
     zz1000_emotion: float = Field(ge=0, le=100)
+
+
+class ManualDouyinEmotionPayload(DouyinEmotionValues):
+    emotion_date: date
 
 
 class ScheduledTaskRunResponse(BaseModel):
@@ -115,3 +118,10 @@ class RootVisibleStrategyResponse(BaseModel):
     owner_username: str
     owner_nickname: str = ""
     owner_role: str
+
+
+class ManualDouyinEmotionResult(BaseModel):
+    emotion_date: date
+    values: DouyinEmotionValues
+    run: ScheduledTaskRunResponse
+    summary: str

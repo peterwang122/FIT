@@ -1,4 +1,4 @@
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel
 
@@ -9,3 +9,8 @@ class ApiResponse(BaseModel, Generic[T]):
     code: int = 0
     message: str = "ok"
     data: T
+
+
+class DeletedResult(BaseModel):
+    id: int
+    status: Literal["deleted"]

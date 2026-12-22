@@ -1,3 +1,5 @@
+import type { AshareOutlookReport as OutlookResponse } from './api.generated'
+
 export type VixBottomStatus = 'true_bottom' | 'false_bottom' | 'true_top' | 'false_top' | 'incomplete'
 
 export interface AshareOutlookCandle {
@@ -49,13 +51,8 @@ export interface AshareReviewArticle {
   chapters: Array<{ id: string; title: string; sections: Array<{ id: string; title: string }> }>
 }
 
-export interface AshareOutlookReport {
-  version: string
-  title: string
-  as_of_at: string
-  market_date: string
-  research_only: boolean
-  live: boolean
+export interface AshareOutlookReport extends Pick<OutlookResponse,
+  'version' | 'title' | 'as_of_at' | 'market_date' | 'research_only' | 'live'> {
   editorial_revision?: { reviewed_on: string; evidence_refreshed: boolean }
   review_article?: AshareReviewArticle
   summary: Array<{ label: string; value: string; detail: string }>
@@ -225,23 +222,7 @@ export interface VixEventTopTrade {
   mfe: number
 }
 
-export interface VixOptionContractCandle {
-  trade_date: string
-  open: number
-  high: number
-  low: number
-  close: number
-  volume: number | null
-  turnover: number | null
-  open_interest: number | null
-}
-
-export interface VixOptionContractKline {
-  exchange: string
-  contract_code: string
-  underlying_code: string | null
-  candles: VixOptionContractCandle[]
-}
+export type { VixOptionContractCandle, VixOptionContractKline } from './api.generated'
 
 export interface VixOptionEvent {
   index_name: string

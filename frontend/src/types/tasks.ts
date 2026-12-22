@@ -7,24 +7,7 @@ export type TaskDeliveryState = 'pending' | 'publishing' | 'published' | 'runnin
 export type TaskMarketScope = 'cn_stock' | 'hk_index' | 'us_index'
 export type RootVisibleStrategyTypeFilter = QuantStrategyType | 'all'
 
-export interface CollectionOption {
-  collector_key: string
-  aliases: string[]
-  label: string
-  description: string
-  group: string
-  creatable: boolean
-  market_scope: TaskMarketScope
-  target_type: 'stock' | 'index' | null
-  requires_target: boolean
-  fixed_target_code: string | null
-  fixed_target_name: string | null
-  schedule_kind: 'manual' | 'calendar' | 'weekday' | 'trading_day'
-  poll_end_time: string | null
-  poll_interval_minutes: number | null
-  poll_inside_run: boolean
-  manual_emotions: boolean
-}
+export type { CollectionOption } from './api.generated'
 
 export interface ScheduledTask {
   id: number
@@ -100,20 +83,7 @@ export interface TaskTogglePayload {
   enabled: boolean
 }
 
-export interface ManualDouyinEmotionPayload {
-  emotion_date: string
-  sz50_emotion: number
-  hs300_emotion: number
-  zz500_emotion: number
-  zz1000_emotion: number
-}
-
-export interface ManualDouyinEmotionResult {
-  emotion_date: string
-  values: Omit<ManualDouyinEmotionPayload, 'emotion_date'>
-  run: ScheduledTaskRun
-  summary: string
-}
+export type { ManualDouyinEmotionPayload, ManualDouyinEmotionResult } from './api.generated'
 
 export interface RootVisibleStrategy {
   id: number

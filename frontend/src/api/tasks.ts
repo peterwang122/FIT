@@ -1,3 +1,4 @@
+import type { DeletedResult } from '../types/api.generated'
 import { http } from './client'
 import type {
   CollectionOption,
@@ -42,7 +43,7 @@ export async function updateTask(taskId: number, payload: TaskPayload) {
 }
 
 export async function deleteTask(taskId: number) {
-  const { data } = await http.delete<ApiResponse<{ id: number; status: string }>>(`/tasks/${taskId}`)
+  const { data } = await http.delete<ApiResponse<DeletedResult>>(`/tasks/${taskId}`)
   return data.data
 }
 
