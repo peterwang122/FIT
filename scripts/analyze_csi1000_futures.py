@@ -10,6 +10,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_ROOT = REPO_ROOT / "backend"
 sys.path.insert(0, str(BACKEND_ROOT))
 
+from app.reports.catalog import FUTURES  # noqa: E402
+from app.reports.store import publish_report  # noqa: E402
+
 from app.db.session import SessionLocal  # noqa: E402
 from app.services.csi1000_futures_analysis import build_report  # noqa: E402
 
@@ -141,16 +144,18 @@ def write_csv(report: dict) -> None:
 
 def main() -> None:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    for filename in LEGACY_REPORT_FILES:
-        (REPORT_DIR / filename).unlink(missing_ok=True)
     with SessionLocal() as db:
         report = build_report(db)
-    (REPORT_DIR / "report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    write_markdown(report)
-    write_csv(report)
+
+    def export(_prior):
+        write_markdown(report)
+        write_csv(report)
+        for filename in LEGACY_REPORT_FILES:
+            (REPORT_DIR / filename).unlink(missing_ok=True)
+
+    if not publish_report(FUTURES, REPORT_DIR / "report.json", report, on_current=export):
+        print("历史报告已归档，当前报告未变")
+        return
     print(
         json.dumps(
             {

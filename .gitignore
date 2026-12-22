@@ -9,3 +9,5 @@ backend/.env
 backend/celerybeat-schedule*
 runtime/
 .DS_Store
+.report-history/
+.*.publish.lock

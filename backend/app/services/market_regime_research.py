@@ -1,18 +1,16 @@
 """Daily index-only research, isolated from the approved strategy/task behavior."""
 
-import json
 import math
-import os
-import tempfile
 from collections import defaultdict
 from datetime import date, datetime, time
-from pathlib import Path
 
 from sqlalchemy import text
+from app.reports.catalog import REGIME
+from app.reports.store import publish_report, read_report
 from app.services.market_regime_model import macro_timeline
 
 
-REPORT_PATH = Path(__file__).resolve().parents[3] / "runtime/reports/market_regime/lightweight.json"
+REPORT_PATH = REGIME.path
 INDEXES = {"sh000985": "中证全指", "sh000300": "沪深300", "sh000905": "中证500", "sh000852": "中证1000"}
 PROXY_CODES = ("sh000300", "sh000905", "sh000852")
 MACRO_CORE = ("m1_yoy", "m2_yoy", "tsf_stock_yoy", "tsf_flow", "tsf_government_bond_flow",
@@ -261,33 +259,14 @@ def build_snapshot(db, target_date, as_of=None):
 
 def publish_snapshot(db, target_date, as_of=None, path=REPORT_PATH):
     report = build_snapshot(db, target_date, as_of)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(report, ensure_ascii=False, default=str, allow_nan=False)
-    # Each cutoff is retained; the latest pointer never makes a failed run look current.
-    archive = path.parent / "daily" / f"{target_date}-{report['as_of_at'].strftime('%Y%m%dT%H%M%S%f')}.json"
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with archive.open("x") as f:
-            f.write(payload)
-    except FileExistsError:
-        pass
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".lightweight-")
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(payload)
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    publish_report(REGIME, path, report)
     return report
 
 
 def read_snapshot(start_date=None, end_date=None):
-    if not REPORT_PATH.exists():
-        return None
     try:
-        report = json.loads(REPORT_PATH.read_text())
-    except (OSError, ValueError):
+        report = read_report(REGIME, REPORT_PATH)
+    except (FileNotFoundError, RuntimeError):
         return None
     report["daily_points"] = [p for p in report["daily_points"]
                               if (start_date is None or p["date"] >= start_date.isoformat())

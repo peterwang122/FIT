@@ -4,6 +4,7 @@ import argparse
 import copy
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from ashare_outlook_analysis import calculate
@@ -15,6 +16,9 @@ from ashare_outlook_synthesis import apply_synthesis
 from ashare_outlook_article import with_review_article
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "backend"))
+from app.reports.catalog import ASHARE  # noqa: E402
+from app.reports.store import atomic_write, publish_report  # noqa: E402
 
 
 def change(rows, key, window):
@@ -294,6 +298,24 @@ def markdown(report):
     return "\n".join(lines)
 
 
+def publish_outlook(path, report):
+    document = path.parent / "ASHARE_OUTLOOK_2026-10-04.md"
+
+    def export(prior):
+        if prior and prior["version"] != report["version"]:
+            version = prior["version"]
+            if Path(version).name != version:
+                raise ValueError("Invalid report version")
+            for source, suffix in ((path, "json"), (document, "md")):
+                archive = path.parent / f"{version}.{suffix}"
+                if source.exists() and not archive.exists():
+                    atomic_write(archive, source.read_bytes())
+        atomic_write(document, markdown(report).encode())
+
+    if not publish_report(ASHARE, path, report, on_current=export):
+        raise SystemExit("历史报告已归档，当前报告未变")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=Path, default=ROOT / "runtime/reports/ashare_outlook/2026-10-04")
@@ -303,8 +325,7 @@ def main():
     if args.format_review:
         path = args.output / "ashare_outlook_2026-10-04.json"
         report = with_review_article(json.loads(path.read_text(encoding="utf-8")))
-        path.write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n", encoding="utf-8")
-        (args.output / "ASHARE_OUTLOOK_2026-10-04.md").write_text(markdown(report), encoding="utf-8")
+        publish_outlook(path, report)
         print(json.dumps({"formatted": str(path), "evidence_refreshed": False, "version": report["version"]}))
         return
     raw, ext = (args.input / "snapshot.json").read_bytes(), (args.input / "external.json").read_bytes()
@@ -316,15 +337,7 @@ def main():
                    args.input / "gap_backfill" if (args.input / "gap_backfill/local.json").exists() else None)
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / "ashare_outlook_2026-10-04.json"
-    if path.exists():
-        prior = json.loads(path.read_bytes())
-        if prior["version"] != report["version"]:
-            archive = args.output / f"{prior['version']}.json"
-            if not archive.exists():
-                archive.write_bytes(path.read_bytes())
-                (args.output / f"{prior['version']}.md").write_bytes((args.output / "ASHARE_OUTLOOK_2026-10-04.md").read_bytes())
-    path.write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n", encoding="utf-8")
-    (args.output / "ASHARE_OUTLOOK_2026-10-04.md").write_text(markdown(report), encoding="utf-8")
+    publish_outlook(path, report)
     print(json.dumps({"report": str(path), "bytes": path.stat().st_size, "sections": len(report["sections"]),
                       "sources": len(report["sources"]), "snapshot": report["provenance"]["snapshot_sha256"]}))
 

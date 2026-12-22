@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import sys
 from dataclasses import asdict, dataclass, replace
@@ -17,6 +16,9 @@ from sqlalchemy import text
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_ROOT = REPO_ROOT / "backend"
 sys.path.insert(0, str(BACKEND_ROOT))
+
+from app.reports.catalog import VIX  # noqa: E402
+from app.reports.store import publish_report  # noqa: E402
 
 REPORT_DIR = REPO_ROOT / "runtime" / "reports" / "vix_option_analysis"
 SLIPPAGE = 0.005
@@ -1733,13 +1735,14 @@ def write_report(
         "events": event_records,
         "top_combinations": [sanitize_record(row) for row in top_combinations.to_dict("records")],
     }
-    (output_dir / "report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False),
-        encoding="utf-8",
-    )
-    event_export.to_csv(output_dir / "events.csv", index=False, encoding="utf-8-sig")
-    top_combinations.to_csv(output_dir / "combinations.csv", index=False, encoding="utf-8-sig")
-    (output_dir / "summary.md").write_text(render_markdown(report), encoding="utf-8")
+
+    def export(_prior):
+        event_export.to_csv(output_dir / "events.csv", index=False, encoding="utf-8-sig")
+        top_combinations.to_csv(output_dir / "combinations.csv", index=False, encoding="utf-8-sig")
+        (output_dir / "summary.md").write_text(render_markdown(report), encoding="utf-8")
+
+    if not publish_report(VIX, output_dir / "report.json", report, on_current=export):
+        print("历史报告已归档，当前报告未变")
     return report
 
 
