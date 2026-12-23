@@ -1,26 +1,17 @@
 <script setup lang="ts">
+import type { IChartApi, ISeriesApi, Logical, LogicalRange, SeriesType, Time } from 'lightweight-charts'
+import type { PanelKey } from './quantChart/types'
+import { createChartLinks } from './quantChart/links'
+import { updateMainChart } from './quantChart/main'
+import { createPanelWriter } from './quantChart/panels'
 import {
-  CandlestickSeries,
-  ColorType,
-  CrosshairMode,
-  HistogramSeries,
-  LineSeries,
-  createChart,
-  type IChartApi,
-  type ISeriesApi,
-  type LineWidth,
-  type Logical,
-  type LogicalRange,
-  type MouseEventParams,
-  type SeriesType,
-  type Time,
-  type WhitespaceData,
-} from 'lightweight-charts'
+  addCandles, addHistogramSeries, addLineSeries, addReferenceLineSeries,
+  addTimelineAnchorSeries, addVixCandles, createPanelChart,
+} from './quantChart/series'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type {
   QuantHighlightBand,
-  QuantHistogramPoint,
   QuantIndicatorParams,
   QuantLinePoint,
 } from '../types/quant'
@@ -57,33 +48,6 @@ import { buildQuantFilterDataset } from '../utils/quantIndicators'
 import { BEAR_SWING_FIELDS } from '../utils/bearSwing'
 import { CSI500_SWING_PLOT_FIELDS } from '../utils/csi500Swing'
 
-type PanelKey =
-  | 'main'
-  | 'macd'
-  | 'kdj'
-  | 'wr'
-  | 'rsi'
-  | 'emotion'
-  | 'basis'
-  | 'breadth'
-  | 'vix'
-  | 'cnPutCall'
-  | 'cnFlowPutCall'
-  | 'cnOptionVix'
-  | 'cffexNetShortDelta'
-  | 'basisDelta'
-  | 'fundPurchaseLimit'
-  | 'marginTrading'
-  | 'marginFinancingNetBuySum'
-  | 'turnoverConcentration'
-  | 'selfSentiment'
-  | 'bearSwing'
-  | 'usVix'
-  | 'usFearGreed'
-  | 'usHedge'
-  | 'usPutCall'
-  | 'usTreasury'
-  | 'usCredit'
 type SubPanelKey = Exclude<PanelKey, 'main'>
 type MainOverlayMode = 'ma' | 'boll'
 type UsPutCallMetricKey =
@@ -600,13 +564,15 @@ let usTreasurySpread10y3mSeries: LineSeriesApi | null = null
 let usCreditSeries: LineSeriesApi | null = null
 let highlightBindings: PrimitiveBinding[] = []
 const timelineAnchorSeriesMap = new Map<PanelKey, LineSeriesApi>()
-let isSyncingRange = false
-let isSyncingCrosshair = false
 let shouldResetVisibleRange = true
 let pendingSymbolRangeReset = false
 let chartRebuildRequested = false
 let chartRebuildPromise: Promise<void> | null = null
-let unsubs: Array<() => void> = []
+const writer = createPanelWriter(panelValueMaps)
+const links = createChartLinks(
+  charts, primarySeriesMap, panelValueMaps, getActivePanelKeys,
+  (date) => { hoveredTradeDate.value = date }, maybeRequestMoreHistory,
+)
 let lastRequestedHistoryBoundary: string | null = null
 
 const visibleSubPanelSet = computed(() => new Set(visibleSubPanels.value))
@@ -2328,60 +2294,12 @@ function buildPlaceholderRow(): SummaryRow {
   return { label: '', value: '-', placeholder: true }
 }
 
-function toLineData(points: QuantLinePoint[]) {
-  return points.map((item) =>
-    item.value === null
-      ? ({ time: item.time as Time } as WhitespaceData<Time>)
-      : ({ time: item.time as Time, value: item.value }),
-  )
-}
-
 function toNullableNumber(value: unknown) {
   const numericValue = Number(value)
   return Number.isFinite(numericValue) ? numericValue : null
 }
 
-function toHistogramData(points: QuantHistogramPoint[]) {
-  return points.map((item) =>
-    item.value === null
-      ? ({ time: item.time as Time } as WhitespaceData<Time>)
-      : ({ time: item.time as Time, value: item.value, color: item.color }),
-  )
-}
-
-function toVixCandleData(
-  points: Array<{
-    trade_date: string
-    open: number | null
-    high: number | null
-    low: number | null
-    close: number | null
-  }>,
-) {
-  return points.map((item) =>
-    item.open === null || item.high === null || item.low === null || item.close === null
-      ? ({ time: item.trade_date as Time } as WhitespaceData<Time>)
-      : {
-          time: item.trade_date as Time,
-          open: item.open,
-          high: item.high,
-          low: item.low,
-          close: item.close,
-        },
-  )
-}
-
 function buildValueMap(points: QuantLinePoint[]) {
-  const result = new Map<string, number>()
-  for (const item of points) {
-    if (item.value !== null && Number.isFinite(item.value)) {
-      result.set(item.time, item.value)
-    }
-  }
-  return result
-}
-
-function buildHistogramValueMap(points: QuantHistogramPoint[]) {
   const result = new Map<string, number>()
   for (const item of points) {
     if (item.value !== null && Number.isFinite(item.value)) {
@@ -2403,7 +2321,7 @@ const indicatorValueMaps = computed(() => {
     macd: {
       dif: buildValueMap(payload.macd.dif.data),
       dea: buildValueMap(payload.macd.dea.data),
-      histogram: buildHistogramValueMap(payload.macd.histogram),
+      histogram: buildValueMap(payload.macd.histogram),
     },
     kdj: {
       k: buildValueMap(payload.kdj.k.data),
@@ -3132,161 +3050,6 @@ const summaryCards = computed<SummaryCard[]>(() => {
   ]
 })
 
-function createBaseChart(container: HTMLDivElement, showTimeScale: boolean, controlsTimeScale = false) {
-  return createChart(container, {
-    autoSize: true,
-    layout: {
-      background: { type: ColorType.Solid, color: '#ffffff' },
-      textColor: '#14213d',
-    },
-    rightPriceScale: {
-      borderColor: '#e2e8f0',
-      autoScale: true,
-    },
-    leftPriceScale: {
-      visible: false,
-      borderColor: '#e2e8f0',
-      autoScale: true,
-    },
-    timeScale: {
-      borderColor: '#e2e8f0',
-      timeVisible: true,
-      visible: showTimeScale,
-    },
-    grid: {
-      vertLines: { color: '#f3f4f6' },
-      horzLines: { color: '#eef2f7' },
-    },
-    crosshair: {
-      mode: CrosshairMode.Normal,
-      vertLine: {
-        color: '#94a3b8',
-        labelBackgroundColor: '#0f4c75',
-      },
-      horzLine: {
-        color: '#94a3b8',
-        labelBackgroundColor: '#0f4c75',
-      },
-    },
-    localization: {
-      locale: 'zh-CN',
-    },
-    handleScroll: controlsTimeScale,
-    handleScale: controlsTimeScale,
-  })
-}
-
-function addLineSeries(chart: IChartApi, color: string, lineWidth: LineWidth = 2, priceScaleId?: string) {
-  return chart.addSeries(LineSeries, {
-    color,
-    lineWidth,
-    lastValueVisible: false,
-    priceLineVisible: false,
-    crosshairMarkerRadius: 3,
-    priceScaleId,
-  })
-}
-
-function addReferenceLineSeries(chart: IChartApi, color: string) {
-  return chart.addSeries(LineSeries, {
-    color,
-    lineWidth: 1,
-    lastValueVisible: false,
-    priceLineVisible: false,
-    crosshairMarkerVisible: false,
-  })
-}
-
-function addTimelineAnchorSeries(chart: IChartApi) {
-  return chart.addSeries(LineSeries, {
-    visible: false,
-    lastValueVisible: false,
-    priceLineVisible: false,
-    crosshairMarkerVisible: false,
-  })
-}
-
-function addHistogramSeries(chart: IChartApi) {
-  return chart.addSeries(HistogramSeries, {
-    priceLineVisible: false,
-    lastValueVisible: false,
-    base: 0,
-  })
-}
-
-function addCandles(chart: IChartApi) {
-  return chart.addSeries(CandlestickSeries, {
-    upColor: '#ef4444',
-    downColor: '#10b981',
-    borderVisible: false,
-    wickUpColor: '#ef4444',
-    wickDownColor: '#10b981',
-  })
-}
-
-function addVixCandles(chart: IChartApi) {
-  return chart.addSeries(CandlestickSeries, {
-    upColor: '#ef4444',
-    downColor: '#10b981',
-    borderVisible: false,
-    wickUpColor: '#ef4444',
-    wickDownColor: '#10b981',
-    lastValueVisible: false,
-    priceLineVisible: false,
-  })
-}
-
-function syncVisibleRange(sourceKey: PanelKey, range: LogicalRange | null) {
-  if (sourceKey !== 'main' || !range || isSyncingRange) {
-    return
-  }
-
-  isSyncingRange = true
-  try {
-    getActivePanelKeys().forEach((panelKey) => {
-      if (panelKey !== sourceKey) {
-        charts[panelKey]?.timeScale().setVisibleLogicalRange(range)
-      }
-    })
-  } finally {
-    isSyncingRange = false
-  }
-}
-
-function syncCrosshair(sourceKey: PanelKey, param: MouseEventParams<Time>) {
-  if (isSyncingCrosshair) {
-    return
-  }
-
-  hoveredTradeDate.value = param.time ? String(param.time) : null
-  isSyncingCrosshair = true
-  try {
-    const time = param.time ? String(param.time) : null
-    getActivePanelKeys().forEach((panelKey) => {
-      if (panelKey === sourceKey) {
-        return
-      }
-
-      const chart = charts[panelKey]
-      const series = primarySeriesMap.get(panelKey)
-      if (!chart || !series || !time) {
-        chart?.clearCrosshairPosition()
-        return
-      }
-
-      const price = panelValueMaps.get(panelKey)?.get(time)
-      if (price === undefined) {
-        chart.clearCrosshairPosition()
-        return
-      }
-
-      chart.setCrosshairPosition(price, time as Time, series)
-    })
-  } finally {
-    isSyncingCrosshair = false
-  }
-}
-
 // A failed request leaves the earliest date unchanged. Re-arm only on a new
 // user gesture so range changes during redraw cannot start a retry loop.
 function beginHistoryGesture() {
@@ -3306,21 +3069,6 @@ function maybeRequestMoreHistory(range: LogicalRange | null) {
   }
   lastRequestedHistoryBoundary = earliestTradeDate
   emit('requestMoreHistory', earliestTradeDate)
-}
-
-function attachSync(panelKey: PanelKey, chart: IChartApi) {
-  const crosshairHandler = (param: MouseEventParams<Time>) => syncCrosshair(panelKey, param)
-  chart.subscribeCrosshairMove(crosshairHandler)
-  unsubs.push(() => chart.unsubscribeCrosshairMove(crosshairHandler))
-
-  if (panelKey === 'main') {
-    const visibleRangeHandler = (range: LogicalRange | null) => {
-      syncVisibleRange(panelKey, range)
-      maybeRequestMoreHistory(range)
-    }
-    chart.timeScale().subscribeVisibleLogicalRangeChange(visibleRangeHandler)
-    unsubs.push(() => chart.timeScale().unsubscribeVisibleLogicalRangeChange(visibleRangeHandler))
-  }
 }
 
 function applyDefaultVisibleRange() {
@@ -3411,446 +3159,95 @@ function syncHighlightBindings() {
 
 function updateAllSeries() {
   if (!mainCandleSeries) return
-
   const payload = indicatorPayload.value
-  mainCandleSeries.setData(mainCandles.value)
-  const timelineData = mainCandles.value.map((item) => ({ time: item.time } as WhitespaceData<Time>))
-  timelineAnchorSeriesMap.forEach((series) => series.setData(timelineData))
-
-  if (overlayMode.value === 'boll') {
-    mainMaSeries.forEach((series) => {
-      series.setData([])
-    })
-    bollSeriesRefs[0]?.setData(toLineData(payload.boll.upper.data))
-    bollSeriesRefs[1]?.setData(toLineData(payload.boll.middle.data))
-    bollSeriesRefs[2]?.setData(toLineData(payload.boll.lower.data))
-  } else {
-    mainMaSeries.forEach((series, index) => {
-      series.setData(toLineData(payload.ma[index]?.data ?? []))
-    })
-    bollSeriesRefs[0]?.setData([])
-    bollSeriesRefs[1]?.setData([])
-    bollSeriesRefs[2]?.setData([])
-  }
-
-  panelValueMaps.set('main', new Map(sortedCandles.value.map((item) => [item.trade_date, item.close])))
+  const bars = mainCandles.value
+  updateMainChart(writer, {
+    candles: mainCandleSeries, ma: mainMaSeries, boll: bollSeriesRefs, anchors: timelineAnchorSeriesMap.values(),
+  }, bars, payload, overlayMode.value)
 
   if (isSubPanelVisible('macd')) {
-    if (!macdDifSeries || !macdDeaSeries || !macdHistogramSeries) return
-    macdDifSeries.setData(toLineData(payload.macd.dif.data))
-    macdDeaSeries.setData(toLineData(payload.macd.dea.data))
-    macdHistogramSeries.setData(toHistogramData(payload.macd.histogram))
-    panelValueMaps.set('macd', buildValueMap(payload.macd.dif.data))
-  } else {
-    panelValueMaps.delete('macd')
+    writer.line(macdDifSeries, payload.macd.dif.data, 'macd')
+    writer.line(macdDeaSeries, payload.macd.dea.data)
+    writer.histogram(macdHistogramSeries, payload.macd.histogram)
   }
-
   if (isSubPanelVisible('kdj')) {
-    if (!kdjSeriesRefs.length) return
-    kdjSeriesRefs[0]?.setData(toLineData(payload.kdj.k.data))
-    kdjSeriesRefs[1]?.setData(toLineData(payload.kdj.d.data))
-    kdjSeriesRefs[2]?.setData(toLineData(payload.kdj.j.data))
-    panelValueMaps.set('kdj', buildValueMap(payload.kdj.k.data))
-  } else {
-    panelValueMaps.delete('kdj')
+    writer.line(kdjSeriesRefs[0], payload.kdj.k.data, 'kdj')
+    writer.line(kdjSeriesRefs[1], payload.kdj.d.data)
+    writer.line(kdjSeriesRefs[2], payload.kdj.j.data)
   }
-
-  if (isSubPanelVisible('wr')) {
-    if (!wrSeries) return
-    wrSeries.setData(toLineData(payload.wr.data))
-    panelValueMaps.set('wr', buildValueMap(payload.wr.data))
-  } else {
-    panelValueMaps.delete('wr')
-  }
-
-  if (isSubPanelVisible('rsi')) {
-    if (!rsiSeries) return
-    rsiSeries.setData(toLineData(payload.rsi.data))
-    panelValueMaps.set('rsi', buildValueMap(payload.rsi.data))
-  } else {
-    panelValueMaps.delete('rsi')
-  }
-
+  if (isSubPanelVisible('wr')) writer.line(wrSeries, payload.wr.data, 'wr')
+  if (isSubPanelVisible('rsi')) writer.line(rsiSeries, payload.rsi.data, 'rsi')
   if (isSubPanelVisible('emotion')) {
-    if (!emotionSeries) return
-    emotionSeries.applyOptions({ color: activeEmotionColor.value })
-    emotionSeries.setData(toLineData(emotionSeriesData.value))
-    panelValueMaps.set('emotion', buildValueMap(emotionSeriesData.value))
-  } else {
-    panelValueMaps.delete('emotion')
+    writer.line(emotionSeries, emotionSeriesData.value, 'emotion', activeEmotionColor.value)
   }
-
   if (isSubPanelVisible('basis')) {
-    if (!basisMainSeries) return
-    const activeSeries = activeBasisSeries.value
-    basisMainSeries.applyOptions({ color: activeSeries?.color ?? '#dc2626' })
-    basisMainSeries.setData(toLineData(activeSeries?.data ?? []))
-    if (props.showBasisMonthLine && basisMonthSeries) {
-      basisMonthSeries.setData(toLineData(quantDataset.value.basis?.month.data ?? []))
-    }
-    panelValueMaps.set('basis', buildValueMap(activeSeries?.data ?? []))
-  } else {
-    panelValueMaps.delete('basis')
+    const basis = activeBasisSeries.value
+    writer.line(basisMainSeries, basis?.data ?? [], 'basis', basis?.color ?? '#dc2626')
+    if (props.showBasisMonthLine) writer.line(basisMonthSeries, quantDataset.value.basis?.month.data ?? [])
   }
-
   if (isSubPanelVisible('breadth')) {
-    if (!breadthSeries || !breadthCountSeries) return
-    breadthSeries.setData(toLineData(quantDataset.value.breadth?.data ?? []))
-    breadthCountSeries.setData(
-      breadthCountSeriesData.value.map((item) => ({
-        time: item.time,
-        value: item.value,
-      })),
-    )
+    writer.line(breadthSeries, quantDataset.value.breadth?.data ?? [])
+    writer.line(breadthCountSeries, breadthCountSeriesData.value)
     panelValueMaps.set('breadth', new Map(breadthSeriesData.value.map((item) => [item.rawDate, item.value])))
-  } else {
-    panelValueMaps.delete('breadth')
   }
-
-  if (isSubPanelVisible('vix')) {
-    if (!vixSeries) return
-    vixSeries.setData(toVixCandleData(vixSeriesData.value))
-    panelValueMaps.set(
-      'vix',
-      new Map(
-        vixSeriesData.value
-          .filter((item) => item.close !== null)
-          .map((item) => [item.trade_date, item.close as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('vix')
-  }
-
+  if (isSubPanelVisible('vix')) writer.quotes('vix', vixSeries, vixSeriesData.value)
   if (isSubPanelVisible('cnPutCall')) {
-    if (!cnPutCallSeries || !cnPutCallReferenceSeries) return
-    const metricConfig = cnOptionPutCallMetricConfig[activeCnOptionPutCallKey.value]
-    cnPutCallSeries.applyOptions({ color: metricConfig.color })
-    cnPutCallSeries.setData(
-      cnOptionPutCallSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    cnPutCallReferenceSeries.setData(mainCandles.value.map((item) => ({ time: item.time, value: 1 })))
-    panelValueMaps.set(
-      'cnPutCall',
-      new Map(cnOptionPutCallSeriesData.value.filter((item) => item.value !== null).map((item) => [item.rawDate, item.value as number])),
-    )
-  } else {
-    panelValueMaps.delete('cnPutCall')
+    writer.line(cnPutCallSeries, cnOptionPutCallSeriesData.value, 'cnPutCall',
+      cnOptionPutCallMetricConfig[activeCnOptionPutCallKey.value].color)
+    writer.reference(cnPutCallReferenceSeries, bars, 1)
   }
-
   if (isSubPanelVisible('cnFlowPutCall')) {
-    if (!cnFlowPutCallSeries || !cnFlowPutCallReferenceSeries) return
-    const metricConfig = cnOptionFlowPutCallMetricConfig[activeCnOptionFlowPutCallKey.value]
-    cnFlowPutCallSeries.applyOptions({ color: metricConfig.color })
-    cnFlowPutCallSeries.setData(
-      cnOptionFlowPutCallSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    cnFlowPutCallReferenceSeries.setData(mainCandles.value.map((item) => ({ time: item.time, value: 1 })))
-    panelValueMaps.set(
-      'cnFlowPutCall',
-      new Map(
-        cnOptionFlowPutCallSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('cnFlowPutCall')
+    writer.line(cnFlowPutCallSeries, cnOptionFlowPutCallSeriesData.value, 'cnFlowPutCall',
+      cnOptionFlowPutCallMetricConfig[activeCnOptionFlowPutCallKey.value].color)
+    writer.reference(cnFlowPutCallReferenceSeries, bars, 1)
   }
-
-  if (isSubPanelVisible('cnOptionVix')) {
-    if (!cnOptionVixSeries) return
-    cnOptionVixSeries.setData(toVixCandleData(cnOptionVixSeriesData.value))
-    panelValueMaps.set(
-      'cnOptionVix',
-      new Map(
-        cnOptionVixSeriesData.value
-          .filter((item) => item.close !== null)
-          .map((item) => [item.trade_date, item.close as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('cnOptionVix')
-  }
-
+  if (isSubPanelVisible('cnOptionVix')) writer.quotes('cnOptionVix', cnOptionVixSeries, cnOptionVixSeriesData.value)
   if (isSubPanelVisible('cffexNetShortDelta')) {
-    if (!cffexNetShortDeltaSeries || !cffexNetShortDeltaReferenceSeries) return
-    const sourceConfig = cffexNetShortDeltaSourceConfig[activeCffexNetShortDeltaSource.value]
-    cffexNetShortDeltaSeries.applyOptions({ color: sourceConfig.color })
-    cffexNetShortDeltaSeries.setData(
-      cffexNetShortDeltaSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    cffexNetShortDeltaReferenceSeries.setData(mainCandles.value.map((item) => ({ time: item.time, value: 0 })))
-    panelValueMaps.set(
-      'cffexNetShortDelta',
-      new Map(
-        cffexNetShortDeltaSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('cffexNetShortDelta')
+    writer.line(cffexNetShortDeltaSeries, cffexNetShortDeltaSeriesData.value, 'cffexNetShortDelta',
+      cffexNetShortDeltaSourceConfig[activeCffexNetShortDeltaSource.value].color)
+    writer.reference(cffexNetShortDeltaReferenceSeries, bars, 0)
   }
-
   if (isSubPanelVisible('basisDelta')) {
-    if (!basisDeltaSeries || !basisDeltaReferenceSeries) return
-    const metricConfig = basisDeltaMetricConfig[activeBasisDeltaMetric.value]
-    basisDeltaSeries.applyOptions({ color: metricConfig.color })
-    basisDeltaSeries.setData(
-      basisDeltaSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    basisDeltaReferenceSeries.setData(mainCandles.value.map((item) => ({ time: item.time, value: 0 })))
-    panelValueMaps.set(
-      'basisDelta',
-      new Map(
-        basisDeltaSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('basisDelta')
+    writer.line(basisDeltaSeries, basisDeltaSeriesData.value, 'basisDelta', basisDeltaMetricConfig[activeBasisDeltaMetric.value].color)
+    writer.reference(basisDeltaReferenceSeries, bars, 0)
   }
-
   if (isSubPanelVisible('fundPurchaseLimit')) {
-    if (!fundPurchaseLimitSeries) return
-    const metricConfig = fundPurchaseLimitMetricConfig[activeFundPurchaseLimitMetric.value]
-    fundPurchaseLimitSeries.applyOptions({ color: metricConfig.color })
-    fundPurchaseLimitSeries.setData(
-      fundPurchaseLimitSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    panelValueMaps.set(
-      'fundPurchaseLimit',
-      new Map(
-        fundPurchaseLimitSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('fundPurchaseLimit')
+    writer.line(fundPurchaseLimitSeries, fundPurchaseLimitSeriesData.value, 'fundPurchaseLimit',
+      fundPurchaseLimitMetricConfig[activeFundPurchaseLimitMetric.value].color)
   }
-
-  if (isSubPanelVisible('marginTrading')) {
-    if (!marginTradingSeries) return
-    const metricConfig = marginTradingMetricConfig[activeMarginTradingMetric.value]
-    marginTradingSeries.applyOptions({
-      color: metricConfig.color,
-      priceFormat: marginTradingPriceFormat(activeMarginTradingMetric.value),
-    })
-    marginTradingSeries.setData(
-      marginTradingSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    panelValueMaps.set(
-      'marginTrading',
-      new Map(
-        marginTradingSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('marginTrading')
+  if (isSubPanelVisible('marginTrading') && marginTradingSeries) {
+    const metric = activeMarginTradingMetric.value
+    writer.style(marginTradingSeries, marginTradingMetricConfig[metric].color, marginTradingPriceFormat(metric))
+    writer.line(marginTradingSeries, marginTradingSeriesData.value, 'marginTrading')
   }
-
   if (isSubPanelVisible('marginFinancingNetBuySum')) {
-    if (!marginFinancingNetBuySumSeries) return
-    marginFinancingNetBuySumSeries.setData(
-      marginFinancingNetBuySumSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    marginFinancingNetBuySumReferenceSeries?.setData(
-      mainCandles.value.map((item) => ({ time: item.time, value: 0 })),
-    )
-    panelValueMaps.set(
-      'marginFinancingNetBuySum',
-      new Map(
-        marginFinancingNetBuySumSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('marginFinancingNetBuySum')
+    writer.line(marginFinancingNetBuySumSeries, marginFinancingNetBuySumSeriesData.value, 'marginFinancingNetBuySum')
+    writer.reference(marginFinancingNetBuySumReferenceSeries, bars, 0)
   }
-
   if (isSubPanelVisible('turnoverConcentration')) {
-    if (!turnoverConcentrationSeries || !turnoverConcentrationReferenceSeries) return
-    const metricConfig = turnoverConcentrationMetricConfig[activeTurnoverConcentrationMetric.value]
-    turnoverConcentrationSeries.applyOptions({ color: metricConfig.color })
-    turnoverConcentrationSeries.setData(
-      turnoverConcentrationSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    turnoverConcentrationReferenceSeries.setData(
-      mainCandles.value.map((item) => ({ time: item.time, value: metricConfig.threshold })),
-    )
-    panelValueMaps.set(
-      'turnoverConcentration',
-      new Map(
-        turnoverConcentrationSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('turnoverConcentration')
+    const metric = turnoverConcentrationMetricConfig[activeTurnoverConcentrationMetric.value]
+    writer.line(turnoverConcentrationSeries, turnoverConcentrationSeriesData.value, 'turnoverConcentration', metric.color)
+    writer.reference(turnoverConcentrationReferenceSeries, bars, metric.threshold)
   }
-
-  if (isSubPanelVisible('bearSwing') && bearSwingSeries) {
-    bearSwingSeries.setData(bearSwingData.value.map((item) => item.value === null
-      ? { time: item.time } : { time: item.time, value: item.value }))
-    panelValueMaps.set('bearSwing', new Map(bearSwingData.value.filter((p) => p.value !== null).map((p) => [String(p.time), p.value!])))
-  } else {
-    panelValueMaps.delete('bearSwing')
-  }
+  if (isSubPanelVisible('bearSwing')) writer.line(bearSwingSeries, bearSwingData.value, 'bearSwing')
   if (isSubPanelVisible('selfSentiment')) {
-    if (!selfSentimentSeries) return
-    const metricConfig = selfSentimentMetricConfig[activeSelfSentimentMetric.value]
-    selfSentimentSeries.applyOptions({ color: metricConfig.color })
-    selfSentimentSeries.setData(
-      selfSentimentSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    selfSentimentReferenceSeries?.setData(
-      sortedCandles.value.map((item) => ({ time: item.trade_date as Time, value: 50 })),
-    )
-    panelValueMaps.set(
-      'selfSentiment',
-      new Map(
-        selfSentimentSeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('selfSentiment')
+    writer.line(selfSentimentSeries, selfSentimentSeriesData.value, 'selfSentiment',
+      selfSentimentMetricConfig[activeSelfSentimentMetric.value].color)
+    writer.reference(selfSentimentReferenceSeries, bars, 50)
   }
-
-  if (isSubPanelVisible('usVix')) {
-    if (!usVixSeries) return
-    usVixSeries.setData(toVixCandleData(usVixSeriesData.value))
-    panelValueMaps.set(
-      'usVix',
-      new Map(
-        usVixSeriesData.value
-          .filter((item) => item.close !== null)
-          .map((item) => [item.trade_date, item.close as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('usVix')
-  }
-
-  if (isSubPanelVisible('usFearGreed')) {
-    if (!usFearGreedSeries) return
-    usFearGreedSeries.setData(toLineData(quantDataset.value.usFearGreed?.data ?? []))
-    panelValueMaps.set(
-      'usFearGreed',
-      new Map(usFearGreedSeriesData.value.filter((item) => item.value !== null).map((item) => [item.rawDate, item.value as number])),
-    )
-  } else {
-    panelValueMaps.delete('usFearGreed')
-  }
-
-  if (isSubPanelVisible('usHedge')) {
-    if (!usHedgeSeries) return
-    usHedgeSeries.setData(toLineData(quantDataset.value.usHedgeProxy?.data ?? []))
-    panelValueMaps.set(
-      'usHedge',
-      new Map(usHedgeSeriesData.value.filter((item) => item.value !== null).map((item) => [item.rawDate, item.value as number])),
-    )
-  } else {
-    panelValueMaps.delete('usHedge')
-  }
-
+  if (isSubPanelVisible('usVix')) writer.quotes('usVix', usVixSeries, usVixSeriesData.value)
+  if (isSubPanelVisible('usFearGreed')) writer.line(usFearGreedSeries, usFearGreedSeriesData.value, 'usFearGreed')
+  if (isSubPanelVisible('usHedge')) writer.line(usHedgeSeries, usHedgeSeriesData.value, 'usHedge')
   if (isSubPanelVisible('usPutCall')) {
-    if (!usPutCallSeries || !usPutCallReferenceSeries) return
-    const metricConfig = usPutCallMetricConfig[activeUsPutCallKey.value]
-    usPutCallSeries.applyOptions({ color: metricConfig.color })
-    usPutCallSeries.setData(
-      usPutCallSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    usPutCallReferenceSeries.setData(mainCandles.value.map((item) => ({ time: item.time, value: 1 })))
-    panelValueMaps.set(
-      'usPutCall',
-      new Map(usPutCallSeriesData.value.filter((item) => item.value !== null).map((item) => [item.rawDate, item.value as number])),
-    )
-  } else {
-    panelValueMaps.delete('usPutCall')
+    writer.line(usPutCallSeries, usPutCallSeriesData.value, 'usPutCall', usPutCallMetricConfig[activeUsPutCallKey.value].color)
+    writer.reference(usPutCallReferenceSeries, bars, 1)
   }
-
   if (isSubPanelVisible('usTreasury')) {
-    if (!usTreasurySpread10y2ySeries || !usTreasurySpread10y3mSeries) return
-    usTreasurySpread10y2ySeries.setData(toLineData(quantDataset.value.usTreasuryYield?.spread10y2y.data ?? []))
-    usTreasurySpread10y3mSeries.setData(toLineData(quantDataset.value.usTreasuryYield?.spread10y3m.data ?? []))
-    panelValueMaps.set(
-      'usTreasury',
-      new Map(
-        usTreasurySpread10y2ySeriesData.value
-          .filter((item) => item.value !== null)
-          .map((item) => [item.rawDate, item.value as number]),
-      ),
-    )
-  } else {
-    panelValueMaps.delete('usTreasury')
+    writer.line(usTreasurySpread10y2ySeries, usTreasurySpread10y2ySeriesData.value, 'usTreasury')
+    writer.line(usTreasurySpread10y3mSeries, usTreasurySpread10y3mSeriesData.value)
   }
-
   if (isSubPanelVisible('usCredit')) {
-    if (!usCreditSeries) return
-    const metricConfig = usCreditMetricConfig[activeUsCreditKey.value]
-    usCreditSeries.applyOptions({ color: metricConfig.color })
-    usCreditSeries.setData(
-      usCreditSeriesData.value.map((item) =>
-        item.value === null
-          ? ({ time: item.time } as WhitespaceData<Time>)
-          : ({ time: item.time, value: item.value }),
-      ),
-    )
-    panelValueMaps.set(
-      'usCredit',
-      new Map(usCreditSeriesData.value.filter((item) => item.value !== null).map((item) => [item.rawDate, item.value as number])),
-    )
-  } else {
-    panelValueMaps.delete('usCredit')
+    writer.line(usCreditSeries, usCreditSeriesData.value, 'usCredit', usCreditMetricConfig[activeUsCreditKey.value].color)
   }
 }
 
@@ -3861,85 +3258,13 @@ function renderCharts() {
   try {
     renderError.value = ''
 
-    charts.main = createBaseChart(mainContainerRef.value!, false, true)
-    if (isSubPanelVisible('macd')) charts.macd = createBaseChart(macdContainerRef.value!, false)
-    if (isSubPanelVisible('kdj')) charts.kdj = createBaseChart(kdjContainerRef.value!, false)
-    if (isSubPanelVisible('wr')) charts.wr = createBaseChart(wrContainerRef.value!, false)
-    if (isSubPanelVisible('rsi')) charts.rsi = createBaseChart(rsiContainerRef.value!, false)
-    if (isSubPanelVisible('emotion')) {
-      charts.emotion = createBaseChart(emotionContainerRef.value!, false)
+    charts.main = createPanelChart('main', mainContainerRef.value!)
+    for (const key of activePanelKeys) {
+      if (key === 'main') continue
+      const panel = createPanelChart(key, getPanelContainer(key)!)
+      charts[key] = panel
+      timelineAnchorSeriesMap.set(key, addTimelineAnchorSeries(panel))
     }
-    if (isSubPanelVisible('basis')) {
-      charts.basis = createBaseChart(basisContainerRef.value!, false)
-    }
-    if (isSubPanelVisible('breadth')) {
-      charts.breadth = createBaseChart(breadthContainerRef.value!, true)
-      charts.breadth.priceScale('left').applyOptions({
-        visible: true,
-        borderColor: '#e2e8f0',
-        autoScale: true,
-      })
-    }
-    if (isSubPanelVisible('vix')) {
-      charts.vix = createBaseChart(vixContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('cnPutCall')) {
-      charts.cnPutCall = createBaseChart(cnPutCallContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('cnFlowPutCall')) {
-      charts.cnFlowPutCall = createBaseChart(cnFlowPutCallContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('cnOptionVix')) {
-      charts.cnOptionVix = createBaseChart(cnOptionVixContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('cffexNetShortDelta')) {
-      charts.cffexNetShortDelta = createBaseChart(cffexNetShortDeltaContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('basisDelta')) {
-      charts.basisDelta = createBaseChart(basisDeltaContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('fundPurchaseLimit')) {
-      charts.fundPurchaseLimit = createBaseChart(fundPurchaseLimitContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('marginTrading')) {
-      charts.marginTrading = createBaseChart(marginTradingContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('marginFinancingNetBuySum')) {
-      charts.marginFinancingNetBuySum = createBaseChart(marginFinancingNetBuySumContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('turnoverConcentration')) {
-      charts.turnoverConcentration = createBaseChart(turnoverConcentrationContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('selfSentiment')) {
-      charts.selfSentiment = createBaseChart(selfSentimentContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('bearSwing')) {
-      charts.bearSwing = createBaseChart(bearSwingContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usVix')) {
-      charts.usVix = createBaseChart(usVixContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usFearGreed')) {
-      charts.usFearGreed = createBaseChart(usFearGreedContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usHedge')) {
-      charts.usHedge = createBaseChart(usHedgeContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usPutCall')) {
-      charts.usPutCall = createBaseChart(usPutCallContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usTreasury')) {
-      charts.usTreasury = createBaseChart(usTreasuryContainerRef.value!, true)
-    }
-    if (isSubPanelVisible('usCredit')) {
-      charts.usCredit = createBaseChart(usCreditContainerRef.value!, true)
-    }
-
-    activePanelKeys.forEach((panelKey) => {
-      if (panelKey === 'main') return
-      const chart = charts[panelKey]
-      if (chart) timelineAnchorSeriesMap.set(panelKey, addTimelineAnchorSeries(chart))
-    })
 
     mainCandleSeries = addCandles(charts.main)
     mainMaSeries = indicatorPayload.value.ma.map((item) => addLineSeries(charts.main!, item.color, 2))
@@ -4095,7 +3420,7 @@ function renderCharts() {
     getActivePanelKeys().forEach((panelKey) => {
       const chart = charts[panelKey]
       if (chart) {
-        attachSync(panelKey, chart)
+        links.attachSync(panelKey, chart)
       }
     })
 
@@ -4170,18 +3495,7 @@ function renderCharts() {
 }
 
 function disposeCharts() {
-  unsubs.forEach((dispose) => dispose())
-  unsubs = []
-
-  cleanupHighlightBindings()
-
-  ALL_PANEL_KEYS.forEach((panelKey) => {
-    charts[panelKey]?.remove()
-    delete charts[panelKey]
-  })
-
-  primarySeriesMap.clear()
-  panelValueMaps.clear()
+  links.dispose(cleanupHighlightBindings)
   timelineAnchorSeriesMap.clear()
   mainCandleSeries = null
   mainMaSeries = []

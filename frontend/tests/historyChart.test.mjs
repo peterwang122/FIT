@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { nextTick } from 'vue'
+import { modules } from './chartModules.mjs'
 import { viewSetup } from './viewHarness.mjs'
 
 for (const name of ['KlineChart', 'QuantIndexChart']) {
@@ -10,6 +11,7 @@ for (const name of ['KlineChart', 'QuantIndexChart']) {
     const events = []
     const candle = { trade_date: '2026-01-05', open: 1, high: 2, low: 1, close: 2 }
     const { state, props } = setup(t, {
+      ...modules,
       'lightweight-charts': {},
       '../utils/dateHighlightPrimitive': {},
       '../utils/quantIndicators': { buildQuantFilterDataset: () => ({}) },
