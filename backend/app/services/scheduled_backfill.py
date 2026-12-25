@@ -5,6 +5,7 @@ from datetime import date
 
 from app.core.config import settings
 from app.models.scheduled_task import ScheduledTask
+from app.services import official_daily
 from app.services.task_service import (
     COLLECTION_DATA_PROBES,
     CollectionDataProbe,
@@ -88,7 +89,7 @@ _PROBES = {
 
 
 def can_backfill(collector_key: str) -> bool:
-    return isinstance(collector_key, str) and collector_key in _PROBES
+    return isinstance(collector_key, str) and (collector_key in _PROBES or collector_key == official_daily.KEY)
 
 
 def _missing(service: TaskService, key: str, target_date: date) -> list[str]:
@@ -110,7 +111,16 @@ def execute_backfill(service: TaskService, task: ScheduledTask, target_date: dat
     definition = service._get_collection_definition(key)
     day = target_date.isoformat()
     label = f"{definition['label']}（{day}）"
-    if not _missing(service, key, target_date):
+    payload = {"target_date": day}
+    if key == official_daily.KEY:
+        service.db.rollback()
+        audits = official_daily.coverage(service.db, target_date)
+        if not all(v.active for v in audits.values()):
+            raise TaskRunTerminalFailure(f"{label}缺目标日成交清单，停止自动补采。")
+        if all(v.ready for v in audits.values()):
+            return f"{label}已逐股复核原目标日数据，未重复采集。"
+        payload["repair"] = True
+    elif not _missing(service, key, target_date):
         return f"{label}原目标日数据已完整，未重复采集。"
 
     # execute_run committed its claim. End the read-only MySQL REPEATABLE READ
@@ -118,7 +128,7 @@ def execute_backfill(service: TaskService, task: ScheduledTask, target_date: dat
     service.db.rollback()
     try:
         response = run_daily_collection_request(
-            collector_key=key, endpoint=definition["endpoint"], payload={"target_date": day},
+            collector_key=key, endpoint=definition["endpoint"], payload=payload,
             max_attempts=1,
         )
     except Exception as exc:
@@ -131,6 +141,8 @@ def execute_backfill(service: TaskService, task: ScheduledTask, target_date: dat
             f"{label}已有同类采集正在执行，5 分钟后复核原目标日数据。",
             countdown_seconds=300,
         )
+    if key == official_daily.KEY:
+        return official_daily.verify(service.db, target_date, response, recovery=True)
     upstream = response.get("upstream_response")
     result = upstream.get("result") if isinstance(upstream, dict) else None
     if (

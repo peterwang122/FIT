@@ -319,3 +319,25 @@ def test_cross_day_no_stale_execution_and_recovery_is_bounded(service):
     row = service.db.get(Run, child)
     assert row.status == "review" and not row.recover_at
     assert service.db.get(Run, rid).status == "missed"
+
+
+def test_abandoned_exchange_run_gets_one_long_repair(service):
+    db = service.db
+    db.get(Task, 1).config_json = {"collector_key": "stock_exchange_official_daily"}
+    db.commit()
+    [rid] = service.enqueue_due_task_runs()
+    [(_, mid, queue)] = published(service)
+    assert queue == "fit-long"
+    assert claim(service, rid, mid)
+    db.commit()
+    advance(service, minutes=6)
+    reconcile(service)
+    advance(service, minutes=6)
+    reconcile(service)
+    reconcile(service)
+    [(repair, _, queue)] = published(service)
+    original = db.get(Run, rid)
+    child = db.get(Run, repair)
+    assert original.status == "review" and child.recovery_of_id == original.id
+    assert child.target_date == original.target_date == START.date()
+    assert queue == "fit-long" and not published(service)

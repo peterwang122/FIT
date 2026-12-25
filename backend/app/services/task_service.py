@@ -2937,6 +2937,7 @@ class TaskService:
                     collector_key=collector_key,
                     endpoint=endpoint,
                     payload=collection_payload,
+                    **({"max_attempts": 1} if collector_key == "stock_exchange_official_daily" else {}),
                 )
         except Exception as exc:  # noqa: BLE001
             error_text = str(exc)
@@ -2969,6 +2970,11 @@ class TaskService:
                 f"{label}已有同类型采集正在运行，本次重复请求已跳过，"
                 "目标日数据是否完整仍待核验。"
             )
+
+        if collector_key == "stock_exchange_official_daily":
+            from app.services.official_daily import verify
+
+            return verify(self.db, explicit_target_trade_date, result)
 
         upstream_status = str(result.get("upstream_status", result.get("status", "ok"))).upper()
         upstream_payload = result.get("upstream_response") if isinstance(result, dict) else None

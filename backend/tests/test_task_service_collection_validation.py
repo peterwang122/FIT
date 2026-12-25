@@ -1288,14 +1288,17 @@ def test_stock_exchange_official_manual_run_passes_previous_trade_date_before_sc
     task.schedule_time = "18:30"
     run = _make_run(task.id)
     run.scheduled_for = datetime(2026, 5, 11, 0, 45)
-    db = _FakeSession(
-        tasks=[task],
-        runs=[run],
-        execute_rows=[
-            {"target_count": 1200, "latest_date": date(2026, 5, 8)},
-            {"target_count": 1600, "latest_date": date(2026, 5, 8)},
-        ],
-    )
+    from app.services import official_daily
+
+    db = _FakeSession(tasks=[task], runs=[run])
+    db.rollback = lambda: None
+    checks = []
+
+    def audit(session, day):
+        checks.append((session, day))
+        return {m: official_daily.Counts(n, n, n, (), ()) for m, n in (("sh", 1200), ("sz", 1600))}
+
+    monkeypatch.setattr(official_daily, "coverage", audit)
     service = TaskService(db)
     service.market_calendar = _FixedMarketCalendar(
         date(2026, 5, 11),
@@ -1309,7 +1312,13 @@ def test_stock_exchange_official_manual_run_passes_previous_trade_date_before_sc
         return {
             "status": "ok",
             "upstream_status": "SUCCESS",
-            "upstream_response": {"task_name": "stock_exchange_official_daily", "result": {"upserted": 2800}},
+            "collector_key": official_daily.KEY,
+            "upstream_response": {
+                "task_name": official_daily.KEY, "status": "SUCCESS",
+                "result": {"status": "SUCCESS", "target_date": "2026-05-08",
+                           "sh": {"price_count": 1200, "row_count": 1200},
+                           "sz": {"price_count": 1600, "row_count": 1600}},
+            },
         }
 
     monkeypatch.setattr(task_service_module, "run_daily_collection_request", _fake_run_daily_collection_request)
@@ -1317,8 +1326,8 @@ def test_stock_exchange_official_manual_run_passes_previous_trade_date_before_sc
     result = service.execute_run(run.id)
 
     assert captured_kwargs["payload"] == {"target_date": "2026-05-08"}
-    assert db.executed[0][1]["target_trade_date"] == date(2026, 5, 8)
-    assert db.executed[1][1]["target_trade_date"] == date(2026, 5, 8)
+    assert captured_kwargs["max_attempts"] == 1
+    assert checks == [(db, date(2026, 5, 8))]
     assert result["status"] == "success"
 
 

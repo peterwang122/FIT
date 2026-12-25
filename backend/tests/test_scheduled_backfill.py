@@ -1,3 +1,4 @@
+import json
 from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, create_autospec
 
@@ -7,8 +8,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.models.scheduled_task import ScheduledTask
-from app.services import scheduled_backfill as backfill
-from app.services.task_service import TaskRunPollingPending, TaskRunTerminalFailure, TaskService
+from app.services import official_daily, scheduled_backfill as backfill
+from app.services.task_service import TaskRunPartial, TaskRunPollingPending, TaskRunTerminalFailure, TaskService
 from app.tasks import collector
 
 
@@ -110,7 +111,7 @@ def test_repair_frozen_day_then_skip_repeat(service, key, table, columns, rows):
 
 
 @pytest.mark.parametrize("key", [
-    "option_minute_daily", "exchange_option_daily", "stock_exchange_official_daily",
+    "option_minute_daily", "exchange_option_daily",
     "douyin_coze_emotion_daily", "forex_daily", "index_cn_daily", "fund_purchase_limit_daily",
     "index_cn_baifenwei_fear_greed_daily", "unknown", "", None,
 ])
@@ -202,3 +203,72 @@ def test_failure_never_counts_as_recovery(empty_dividend, outcome):
     assert ("仍不完整" in error) == (outcome == "no_commit")
     request.assert_called_once()
     assert request.call_args.kwargs["max_attempts"] == 1
+
+
+@pytest.fixture
+def quotes(service):
+    db = service.db
+    sql = db.connection().exec_driver_sql
+    sql("CREATE TABLE stock_daily_data (trade_date, prefixed_code, turnover_amount, data_source)")
+    fields = ", ".join(official_daily.PRICE + official_daily.METRICS)
+    sql(f"CREATE TABLE stock_exchange_official_daily_data (trade_date, exchange, stock_code, prefixed_code, "
+        f"data_source, {fields}, pe_rate, raw_trading_json, raw_metrics_json)")
+    for code, amount in (("sh600000", 10), ("sz000001", 10), ("sz000002", 0), ("bj920001", 10)):
+        sql("INSERT INTO stock_daily_data VALUES (?,?,?,'stock_zh_a_spot')", (str(DAY), code, amount))
+    sh = {"TX_DATE": "20260422", "DATE_TYPE": "D", "SEC_CODE": "600000", "PE_RATE": "-"}
+    sz = {"lastDate": str(DAY), "data": [{k: "1,200.01" for k in official_daily.SZ_FIELDS}]}
+    for code, source, bar, raw in [
+        ("sh600000", "sse_official_daily", sh, sh),
+        ("sz000001", "szse_official_daily", [str(DAY)] + [1] * 8, sz),
+    ]:
+        sql("INSERT INTO stock_exchange_official_daily_data VALUES (?,?,?,?,?,1,1,1,1,1,1,1,1,1,1,1,NULL,?,?)",
+            (str(DAY), code[:2].upper(), code[2:], code, source, json.dumps(bar), json.dumps(raw)))
+    db.commit()
+    return db
+
+
+def _receipt():
+    receipt = _success(official_daily.KEY)
+    for m in ("sh", "sz"):
+        receipt["upstream_response"]["result"][m] = {"price_count": 1, "row_count": 1}
+    return receipt
+
+
+def test_official_recovery_and_no_duplicate_requests(service, quotes):
+    key = official_daily.KEY
+    request = backfill.run_daily_collection_request
+    assert backfill.can_backfill(key)
+    assert official_daily.coverage(quotes, DAY)["sz"].missing_metrics == ("sz000001",)
+
+    def commit(**kw):
+        assert kw["payload"] == {"target_date": str(DAY), "repair": True} and kw["max_attempts"] == 1
+        with quotes.get_bind().begin() as conn:
+            conn.exec_driver_sql("UPDATE stock_exchange_official_daily_data SET pe_rate=1200.01 WHERE exchange='SZ'")
+        return _receipt()
+
+    request.side_effect = commit
+    assert "通过入库复核" in backfill.execute_backfill(service, _task(key), DAY)
+    assert "未重复采集" in backfill.execute_backfill(service, _task(key), DAY)
+    request.assert_called_once()
+    with pytest.raises(TaskRunTerminalFailure, match="缺目标日成交清单"):
+        backfill.execute_backfill(service, _task(key), OTHER)
+    request.assert_called_once()
+
+
+@pytest.mark.parametrize("bad", ["raw_metrics_json='{}'", "raw_trading_json='[]'", "turnover_rate=NULL",
+                                  "prefixed_code='sz000003', stock_code='000003'", "data_source='spot'"])
+def test_official_false_success_or_wrong_code(service, quotes, bad):
+    quotes.connection().exec_driver_sql(
+        f"UPDATE stock_exchange_official_daily_data SET pe_rate=1,{bad} WHERE exchange='SZ'")
+    quotes.commit()
+    with pytest.raises(TaskRunTerminalFailure, match="未通过"):
+        official_daily.verify(quotes, DAY, _receipt())
+
+
+def test_official_paused_and_wrong_date(service, quotes):
+    receipt = _receipt()
+    receipt["upstream_response"]["result"]["sz"]["stopped_reason"] = "HTTP 429"
+    with pytest.raises(TaskRunPartial, match="暂停自动重试"):
+        official_daily.verify(quotes, DAY, receipt)
+    with pytest.raises(TaskRunTerminalFailure, match="日期不符"):
+        official_daily.verify(quotes, OTHER, receipt)
