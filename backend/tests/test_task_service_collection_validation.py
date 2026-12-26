@@ -1331,6 +1331,39 @@ def test_stock_exchange_official_manual_run_passes_previous_trade_date_before_sc
     assert result["status"] == "success"
 
 
+def test_official_scheduled_mode_and_measured_rate(monkeypatch):
+    from app.services import official_daily
+
+    task = _make_collection_task(official_daily.KEY)
+    task.schedule_time = "18:30"
+    db = _FakeSession(tasks=[task])
+    db.rollback = lambda: None
+    service = TaskService(db)
+    day = date(2026, 12, 28)
+    monkeypatch.setattr(official_daily, "coverage", lambda session, target: {
+        m: official_daily.Counts(1, 1, 1, (), ()) for m in ("sh", "sz")
+    })
+
+    def collect(**kwargs):
+        assert kwargs["payload"] == {"target_date": day.isoformat(), "scheduled": True}
+        assert kwargs["max_attempts"] == 1
+        rows = {"price_count": 1, "row_count": 1}
+        return {
+            "status": "ok", "collector_key": official_daily.KEY, "upstream_status": "SUCCESS",
+            "upstream_response": {
+                "task_name": official_daily.KEY, "status": "SUCCESS",
+                "result": {"target_date": day.isoformat(), "status": "SUCCESS", "sh": rows,
+                           "sz": {**rows, "pacing": {"rps_cap": 14, "peak_1s": 12, "slowdowns": 1}}},
+            },
+        }
+
+    monkeypatch.setattr(task_service_module, "run_daily_collection_request", collect)
+    summary = service._execute_collection_task(task, reference_dt=datetime(2026, 12, 28, 18, 30),
+                                               trigger_type="schedule", frozen_target=day)
+    assert "每秒上限 14，峰值 12，降速 1 次" in summary
+    assert "已通过入库复核" in summary
+
+
 def test_hk_index_futures_scheduled_run_passes_current_trade_date(monkeypatch):
     task = _make_collection_task("hk_index_futures_daily", market_scope="hk_index")
     task.schedule_time = "22:45"

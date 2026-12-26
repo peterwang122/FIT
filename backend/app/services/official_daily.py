@@ -134,6 +134,10 @@ def verify(db, target: date, response, *, recovery=False) -> str:
         counts = audits[market]
         report = result[market]
         detail = f"{label}价格 {counts.prices}，指标完整 {counts.complete}"
+        pacing = report.get("pacing")
+        if isinstance(pacing, dict) and pacing.get("rps_cap") is not None:
+            detail += (f"，每秒上限 {pacing['rps_cap']}，峰值 {pacing.get('peak_1s', '-')}"
+                       f"，降速 {pacing.get('slowdowns', 0)} 次，耗时 {pacing.get('elapsed_s', '-')} 秒")
         if not counts.active:
             detail += "，缺目标日成交清单"
         for name, missing in (("缺价格", counts.missing_prices), ("缺指标", counts.missing_metrics)):

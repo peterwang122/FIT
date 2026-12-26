@@ -2907,6 +2907,10 @@ class TaskService:
                 "hk_index_futures_daily",
             }:
                 collection_payload = {"target_date": explicit_target_trade_date.isoformat()}
+                if (collector_key == "stock_exchange_official_daily" and trigger_type == "schedule"
+                        and reference_dt is not None and reference_dt.date() == explicit_target_trade_date
+                        and reference_dt.strftime("%H:%M") == "18:30"):
+                    collection_payload["scheduled"] = True
         elif collector_key == "douyin_coze_emotion_daily":
             explicit_target_trade_date = explicit_target_trade_date or self._collection_target_trade_date(collector_key, reference_dt)
             collection_payload = {"target_date": explicit_target_trade_date.isoformat()}
